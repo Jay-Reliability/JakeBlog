@@ -571,23 +571,33 @@ def render_rich_editor(initial_html: str, editor_id: str) -> str:
 
 
 def inject_custom_css() -> None:
-    """어두운 다크 블루(Dark Blue) 배경과 고대비 흰색(White) 텍스트 스타일을 적용합니다."""
+    """어두운 다크 블루(Dark Blue) 배경과 고대비 텍스트 스타일을 적용합니다."""
     st.markdown(
         """
         <style>
-        /* 전체 페이지 배경 및 기본 폰트/색상 */
+        /* =====================================================================
+           1. 전체 페이지 배경 및 상단 헤더 여백 (에러 1: 헤더 짤림 방지)
+           ===================================================================== */
         html, body, [data-testid="stAppViewContainer"], .stApp {
             background: linear-gradient(180deg, #061224 0%, #0a1c38 50%, #0d2345 100%) !important;
             color: #ffffff !important;
         }
 
         [data-testid="stHeader"] {
-            background-color: rgba(6, 18, 36, 0.88) !important;
+            background-color: rgba(6, 18, 36, 0.92) !important;
             border-bottom: 1px solid #1b3b6f;
         }
 
+        [data-testid="stHeader"] button,
+        [data-testid="stHeader"] svg {
+            color: #dbeafe !important;
+            fill: #dbeafe !important;
+        }
+
+        /* stHeader(높이 ~60px) 아래로 본문 콘텐츠가 가려지지 않도록 충분한 상단 패딩 확보 */
+        [data-testid="stMainBlockContainer"],
         .block-container {
-            padding-top: 1.5rem !important;
+            padding-top: 4.8rem !important;
             padding-bottom: 3rem !important;
             max-width: 1240px !important;
         }
@@ -601,59 +611,316 @@ def inject_custom_css() -> None:
             color: #bfdbfe !important;
         }
 
-        /* 입력 위젯 (검색창, 아이디/비밀번호, 선택박스, 파일업로더) */
+        /* =====================================================================
+           2. 다이얼로그 모달 (에러 2: 흰색 배경 + Dark Blue 글자)
+           Streamlit 버전에 따라 div[role="dialog"] 또는 section[role="dialog"] 사용
+           ===================================================================== */
+        [data-testid="stDialog"] [role="dialog"],
+        [role="dialog"],
+        section[role="dialog"],
+        div[role="dialog"] {
+            background-color: #ffffff !important;
+            border: 2px solid #2563eb !important;
+            border-radius: 12px !important;
+            color: #0a1f44 !important;
+        }
+
+        [data-testid="stDialog"] [role="dialog"] h1,
+        [data-testid="stDialog"] [role="dialog"] h2,
+        [data-testid="stDialog"] [role="dialog"] h3,
+        [data-testid="stDialog"] [role="dialog"] h4,
+        [data-testid="stDialog"] [role="dialog"] p,
+        [data-testid="stDialog"] [role="dialog"] span,
+        [data-testid="stDialog"] [role="dialog"] label,
+        [data-testid="stDialog"] [role="dialog"] div,
+        [data-testid="stDialog"] [role="dialog"] code,
+        [role="dialog"] h1,
+        [role="dialog"] h2,
+        [role="dialog"] h3,
+        [role="dialog"] h4,
+        [role="dialog"] p,
+        [role="dialog"] span,
+        [role="dialog"] label,
+        [role="dialog"] div,
+        [role="dialog"] code,
+        [data-testid="stDialog"] [data-testid="stCaptionContainer"] p {
+            color: #0a1f44 !important;
+        }
+
+        [data-testid="stDialog"] button[aria-label="Close"],
+        [data-testid="stDialog"] button[aria-label="Close"] svg,
+        [role="dialog"] button[aria-label="Close"],
+        [role="dialog"] button[aria-label="Close"] svg {
+            color: #0a1f44 !important;
+            fill: #0a1f44 !important;
+        }
+
+        /* =====================================================================
+           3. 모든 텍스트 입력창 / Textarea / Selectbox (에러 3, 4, 6)
+              배경색: 흰색(#ffffff) / 글자색: Dark Blue(#0a1f44)
+           ===================================================================== */
+        [data-testid="stTextInputRootElement"],
+        [data-testid="stTextAreaRootElement"],
+        [data-testid="stNumberInputContainer"],
+        [data-testid="stSelectbox"] div[role="group"],
+        [data-testid="stSelectbox"] div[data-baseweb="select"] > div,
         div[data-baseweb="input"] > div,
         div[data-baseweb="textarea"] > div,
         div[data-baseweb="select"] > div {
-            background-color: #0e2447 !important;
-            border: 1px solid #2b5490 !important;
-            color: #ffffff !important;
+            background-color: #ffffff !important;
+            border: 1.5px solid #3b82f6 !important;
+            color: #0a1f44 !important;
             border-radius: 8px !important;
         }
 
-        input, textarea {
+        /* 비밀번호 보기 아이콘 근처 내부 이중 테두리 제거 */
+        [data-testid="stTextInputRootElement"] div[data-baseweb="base-input"] {
+            background-color: #ffffff !important;
+            border: none !important;
+        }
+
+        [data-testid="stTextInputField"],
+        [data-testid="stTextInputRootElement"] input,
+        [data-testid="stTextAreaRootElement"] textarea,
+        [data-testid="stNumberInputContainer"] input,
+        [data-testid="stDialog"] [data-testid="stTextInputField"],
+        [data-testid="stDialog"] [data-testid="stTextAreaRootElement"] textarea,
+        [data-testid="stDialog"] [data-testid="stNumberInputContainer"] input,
+        input[type="text"],
+        input[type="password"],
+        input[type="number"],
+        textarea {
+            background-color: #ffffff !important;
+            color: #0a1f44 !important;
+            -webkit-text-fill-color: #0a1f44 !important;
+            caret-color: #0a1f44 !important;
+        }
+
+        /* Selectbox 닫힌 상태 텍스트 및 내부 요소 (BaseWeb + React Aria 모두 대응) */
+        [data-testid="stSelectbox"] div[data-baseweb="select"] > div *,
+        [data-testid="stSelectbox"] div[role="group"] *,
+        div[data-baseweb="select"] * {
+            color: #0a1f44 !important;
+            -webkit-text-fill-color: #0a1f44 !important;
+            background-color: transparent !important;
+        }
+
+        [data-testid="stSelectbox"] input,
+        input[role="combobox"] {
+            background-color: transparent !important;
+            color: #0a1f44 !important;
+            -webkit-text-fill-color: #0a1f44 !important;
+            caret-color: #0a1f44 !important;
+        }
+
+        [data-testid="stSelectbox"] svg {
+            color: #0a1f44 !important;
+            fill: #0a1f44 !important;
+        }
+
+        /* 비활성화된 입력창(예: 로그인 상태 댓글 작성자명)도 선명한 Dark Blue 유지 */
+        input:disabled,
+        textarea:disabled,
+        [data-testid="stTextInputRootElement"] input:disabled,
+        [data-testid="stTextAreaRootElement"] textarea:disabled {
+            background-color: #eef4ff !important;
+            color: #0a1f44 !important;
+            -webkit-text-fill-color: #0a1f44 !important;
+            opacity: 0.92 !important;
+        }
+
+        input::placeholder,
+        textarea::placeholder {
+            color: #4a6fa5 !important;
+            -webkit-text-fill-color: #4a6fa5 !important;
+            opacity: 0.85 !important;
+        }
+
+        /* 입력창 내부 아이콘 버튼(비밀번호 보기, 지우기 X, Selectbox 화살표, 숫자 +/-) */
+        [data-testid="stTextInputRootElement"] button,
+        [data-testid="stSelectbox"] div[role="group"] button,
+        [data-testid="stNumberInputContainer"] button {
+            background-color: transparent !important;
+            border: none !important;
+            color: #0a1f44 !important;
+        }
+
+        [data-testid="stTextInputRootElement"] button svg,
+        [data-testid="stSelectbox"] div[role="group"] button svg,
+        [data-testid="stNumberInputContainer"] button svg {
+            color: #0a1f44 !important;
+            fill: #0a1f44 !important;
+        }
+
+        /* Selectbox 드롭다운 팝업 목록 (에러 4: 흰색 배경 + Dark Blue 글자) */
+        [role="listbox"],
+        div[role="listbox"],
+        ul[role="listbox"],
+        div[data-baseweb="popover"],
+        div[data-baseweb="popover"] > div,
+        ul[data-testid="stSelectboxVirtualDropdown"] {
+            background-color: #ffffff !important;
+            color: #0a1f44 !important;
+        }
+
+        [role="listbox"],
+        ul[data-testid="stSelectboxVirtualDropdown"] {
+            border: 1.5px solid #3b82f6 !important;
+            border-radius: 8px !important;
+        }
+
+        [role="option"],
+        [role="option"] *,
+        div[data-baseweb="popover"] li,
+        div[data-baseweb="popover"] li *,
+        ul[data-testid="stSelectboxVirtualDropdown"] li,
+        ul[data-testid="stSelectboxVirtualDropdown"] li * {
+            background-color: #ffffff !important;
+            color: #0a1f44 !important;
+        }
+
+        [role="option"]:hover,
+        [role="option"][aria-selected="true"],
+        [role="option"][data-focused="true"],
+        ul[data-testid="stSelectboxVirtualDropdown"] li:hover,
+        ul[data-testid="stSelectboxVirtualDropdown"] li[aria-selected="true"] {
+            background-color: #dbeafe !important;
+            color: #0a1f44 !important;
+        }
+
+        [role="option"]:hover *,
+        [role="option"][aria-selected="true"] *,
+        [role="option"][data-focused="true"] *,
+        ul[data-testid="stSelectboxVirtualDropdown"] li:hover *,
+        ul[data-testid="stSelectboxVirtualDropdown"] li[aria-selected="true"] * {
+            background-color: transparent !important;
+            color: #0a1f44 !important;
+        }
+
+        /* =====================================================================
+           4. 파일 업로더 및 Upload 버튼 (에러 5)
+           ===================================================================== */
+        [data-testid="stFileUploader"] section,
+        [data-testid="stFileUploaderDropzone"] {
+            background-color: #0d2242 !important;
+            border: 1.5px dashed #60a5fa !important;
+            border-radius: 10px !important;
             color: #ffffff !important;
-            -webkit-text-fill-color: #ffffff !important;
         }
 
-        input::placeholder, textarea::placeholder {
-            color: #93c5fd !important;
-            -webkit-text-fill-color: #93c5fd !important;
-            opacity: 0.8;
+        [data-testid="stFileUploaderDropzoneInstructions"],
+        [data-testid="stFileUploaderDropzoneInstructions"] * {
+            color: #dbeafe !important;
         }
 
-        ul[role="listbox"], ul[role="listbox"] li {
-            background-color: #0e2447 !important;
+        /* Upload 버튼: 흰색 배경 + Dark Blue 텍스트 및 아이콘 */
+        [data-testid="stFileUploader"] button,
+        [data-testid="stFileUploaderDropzone"] button {
+            background-color: #ffffff !important;
+            border: 1.5px solid #3b82f6 !important;
+            color: #0a1f44 !important;
+            border-radius: 8px !important;
+            font-weight: 700 !important;
+        }
+
+        [data-testid="stFileUploader"] button *,
+        [data-testid="stFileUploaderDropzone"] button * {
+            color: #0a1f44 !important;
+            fill: #0a1f44 !important;
+        }
+
+        [data-testid="stFileUploader"] button:hover,
+        [data-testid="stFileUploaderDropzone"] button:hover {
+            background-color: #dbeafe !important;
+            border-color: #2563eb !important;
+        }
+
+        /* 업로드 완료된 파일 목록 가독성 */
+        [data-testid="stFileUploaderFile"],
+        [data-testid="stFileUploaderFile"] *,
+        [data-testid="stFileUploaderFileName"] {
             color: #ffffff !important;
         }
 
-        /* 버튼 스타일 */
+        [data-testid="stFileUploaderDeleteBtn"] button {
+            background-color: #13315e !important;
+            border: 1px solid #3b82f6 !important;
+            color: #ffffff !important;
+        }
+
+        [data-testid="stFileUploaderDeleteBtn"] button * {
+            color: #ffffff !important;
+            fill: #ffffff !important;
+        }
+
+        /* =====================================================================
+           5. 일반 버튼 / Form Submit 버튼 (다이얼로그 내부 포함)
+           ===================================================================== */
         div.stButton > button,
         div.stDownloadButton > button,
-        div.stLinkButton > a {
+        div.stLinkButton > a,
+        [data-testid="stFormSubmitButton"] > button,
+        [data-testid="stDialog"] [role="dialog"] div.stButton > button,
+        [data-testid="stDialog"] [role="dialog"] div.stLinkButton > a,
+        [data-testid="stDialog"] [role="dialog"] [data-testid="stFormSubmitButton"] > button,
+        [role="dialog"] div.stButton > button,
+        [role="dialog"] div.stLinkButton > a,
+        [role="dialog"] [data-testid="stFormSubmitButton"] > button {
             background-color: #13315e !important;
             color: #ffffff !important;
             border: 1px solid #2c5aa0 !important;
             border-radius: 8px !important;
             font-weight: 600 !important;
+            white-space: nowrap !important;
             transition: all 0.15s ease !important;
+        }
+
+        div.stButton > button *,
+        div.stDownloadButton > button *,
+        div.stLinkButton > a *,
+        [data-testid="stFormSubmitButton"] > button *,
+        [data-testid="stDialog"] [role="dialog"] div.stButton > button *,
+        [data-testid="stDialog"] [role="dialog"] div.stLinkButton > a *,
+        [data-testid="stDialog"] [role="dialog"] [data-testid="stFormSubmitButton"] > button *,
+        [role="dialog"] div.stButton > button *,
+        [role="dialog"] div.stLinkButton > a *,
+        [role="dialog"] [data-testid="stFormSubmitButton"] > button * {
+            color: #ffffff !important;
+            fill: #ffffff !important;
         }
 
         div.stButton > button:hover,
         div.stDownloadButton > button:hover,
-        div.stLinkButton > a:hover {
+        div.stLinkButton > a:hover,
+        [data-testid="stFormSubmitButton"] > button:hover,
+        [data-testid="stDialog"] [role="dialog"] div.stButton > button:hover,
+        [data-testid="stDialog"] [role="dialog"] div.stLinkButton > a:hover,
+        [data-testid="stDialog"] [role="dialog"] [data-testid="stFormSubmitButton"] > button:hover,
+        [role="dialog"] div.stButton > button:hover,
+        [role="dialog"] div.stLinkButton > a:hover,
+        [role="dialog"] [data-testid="stFormSubmitButton"] > button:hover {
             background-color: #1d498a !important;
             border-color: #60a5fa !important;
             color: #ffffff !important;
         }
 
-        div.stButton > button[kind="primary"] {
+        div.stButton > button[kind="primary"],
+        [data-testid="stFormSubmitButton"] > button[kind="primaryFormSubmit"],
+        [data-testid="stDialog"] [role="dialog"] div.stButton > button[kind="primary"],
+        [data-testid="stDialog"] [role="dialog"] [data-testid="stFormSubmitButton"] > button[kind="primaryFormSubmit"],
+        [role="dialog"] div.stButton > button[kind="primary"],
+        [role="dialog"] [data-testid="stFormSubmitButton"] > button[kind="primaryFormSubmit"] {
             background-color: #2563eb !important;
             border-color: #60a5fa !important;
             color: #ffffff !important;
         }
 
-        div.stButton > button[kind="primary"]:hover {
+        div.stButton > button[kind="primary"]:hover,
+        [data-testid="stFormSubmitButton"] > button[kind="primaryFormSubmit"]:hover,
+        [data-testid="stDialog"] [role="dialog"] div.stButton > button[kind="primary"]:hover,
+        [data-testid="stDialog"] [role="dialog"] [data-testid="stFormSubmitButton"] > button[kind="primaryFormSubmit"]:hover,
+        [role="dialog"] div.stButton > button[kind="primary"]:hover,
+        [role="dialog"] [data-testid="stFormSubmitButton"] > button[kind="primaryFormSubmit"]:hover {
             background-color: #1d4ed8 !important;
         }
 
@@ -665,23 +932,20 @@ def inject_custom_css() -> None:
             cursor: not-allowed !important;
         }
 
-        /* 모달(Dialog) 및 Expander */
-        div[role="dialog"] {
-            background-color: #0b1d3a !important;
-            border: 1px solid #2b5490 !important;
-            color: #ffffff !important;
+        div.stButton > button:disabled * {
+            color: #64748b !important;
         }
 
+        /* Expander 및 알림 배너 가독성 */
         [data-testid="stExpander"] {
             background-color: #0d2242 !important;
             border: 1px solid #23477c !important;
             border-radius: 8px !important;
         }
 
-        [data-testid="stFileUploader"] section {
-            background-color: #0d2242 !important;
-            border: 1px dashed #3b82f6 !important;
-            color: #ffffff !important;
+        [data-testid="stAlert"] *,
+        [data-testid="stNotification"] * {
+            color: #0a1f44 !important;
         }
 
         /* 커스텀 블로그 UI 카드 및 헤더 */
@@ -1045,7 +1309,7 @@ def render_header() -> None:
     with col_auth:
         user = st.session_state.get("current_user")
         if user:
-            c1, c2, c3 = st.columns([1.2, 1.3, 1.0])
+            c1, c2, c3 = st.columns([1.1, 1.3, 1.2])
             with c1:
                 st.markdown(
                     f"<div style='padding:7px 10px;background:#10294d;border:1px solid #2b5490;"

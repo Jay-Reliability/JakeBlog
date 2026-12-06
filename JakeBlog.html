@@ -161,13 +161,18 @@
 
     .popover-panel input[type="number"],
     .popover-panel input[type="text"] {
-      background-color: var(--bg-editor);
-      color: var(--text-main);
-      border: 1px solid var(--border);
+      background-color: #ffffff;
+      color: #0a1f44;
+      border: 1.5px solid #3b82f6;
       border-radius: 5px;
       padding: 4px 8px;
       font-size: 13px;
       outline: none;
+    }
+
+    .popover-panel input[type="number"]::placeholder,
+    .popover-panel input[type="text"]::placeholder {
+      color: #4a6fa5;
     }
 
     .popover-panel input[type="number"] {
@@ -377,10 +382,10 @@
       </div>
 
       <div class="toolbar-group">
-        <button type="button" class="tb-btn" id="btnTablePopover" onclick="togglePopover('tablePopover')">📊 표 삽입</button>
+        <button type="button" class="tb-btn" id="btnTablePopover" onclick="toggleEditorPopover('tablePopover')">📊 표 삽입</button>
         <button type="button" class="tb-btn" onclick="triggerImageUpload()">🖼️ 그림 파일</button>
-        <button type="button" class="tb-btn" id="btnImageUrlPopover" onclick="togglePopover('imageUrlPopover')">🔗 그림 URL</button>
-        <button type="button" class="tb-btn" id="btnLinkPopover" onclick="togglePopover('linkPopover')">🌐 링크</button>
+        <button type="button" class="tb-btn" id="btnImageUrlPopover" onclick="toggleEditorPopover('imageUrlPopover')">🔗 그림 URL</button>
+        <button type="button" class="tb-btn" id="btnLinkPopover" onclick="toggleEditorPopover('linkPopover')">🌐 링크</button>
         <button type="button" class="tb-btn" title="서식 지우기" onclick="runCmd('removeFormat')">서식제거</button>
       </div>
 
@@ -602,7 +607,7 @@
       updateFrameHeight();
     }
 
-    function togglePopover(id) {
+    function toggleEditorPopover(id) {
       saveSelection();
       const target = document.getElementById(id);
       const wasOpen = target.classList.contains("open");
