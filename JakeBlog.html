@@ -1,0 +1,779 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Jake's Blog WYSIWYG Editor</title>
+  <style>
+    :root {
+      --bg-outer: #0a1930;
+      --bg-toolbar: #0f2547;
+      --bg-editor: #081529;
+      --bg-control: #14325e;
+      --bg-control-hover: #1d4580;
+      --bg-popover: #10294d;
+      --border: #254b82;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --text-main: #ffffff;
+      --text-muted: #bfd6f6;
+      --success: #34d399;
+      --warning: #fbbf24;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background-color: var(--bg-outer);
+      color: var(--text-main);
+      font-family: "Malgun Gothic", "Apple SD Gothic Neo", "Noto Sans KR", Arial, sans-serif;
+      overflow-x: hidden;
+    }
+
+    .editor-shell {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background-color: var(--bg-outer);
+      overflow: hidden;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+    }
+
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      padding: 10px 12px;
+      background-color: var(--bg-toolbar);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .toolbar-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding-right: 8px;
+      margin-right: 2px;
+      border-right: 1px solid var(--border);
+    }
+
+    .toolbar-group:last-child {
+      border-right: none;
+      margin-left: auto;
+      padding-right: 0;
+    }
+
+    .tb-btn, .tb-select {
+      background-color: var(--bg-control);
+      color: var(--text-main);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 9px;
+      font-size: 13px;
+      line-height: 1.2;
+      cursor: pointer;
+      transition: background-color 0.15s ease, border-color 0.15s ease;
+    }
+
+    .tb-btn:hover, .tb-select:hover {
+      background-color: var(--bg-control-hover);
+      border-color: var(--accent);
+    }
+
+    .tb-btn.active {
+      background-color: var(--accent);
+      border-color: #60a5fa;
+      color: #ffffff;
+    }
+
+    .tb-select {
+      padding: 4px 8px;
+      outline: none;
+    }
+
+    .tb-select option {
+      background-color: #0d2140;
+      color: #ffffff;
+    }
+
+    .color-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      background-color: var(--bg-control);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 2px 6px;
+      font-size: 12px;
+      color: var(--text-muted);
+      cursor: pointer;
+    }
+
+    .color-wrap input[type="color"] {
+      width: 22px;
+      height: 22px;
+      padding: 0;
+      border: none;
+      background: transparent;
+      cursor: pointer;
+    }
+
+    .swatch-row {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+    }
+
+    .swatch {
+      width: 15px;
+      height: 15px;
+      border-radius: 50%;
+      border: 1px solid rgba(255, 255, 255, 0.45);
+      cursor: pointer;
+      padding: 0;
+    }
+
+    .popover-panel {
+      display: none;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 12px;
+      background-color: var(--bg-popover);
+      border-bottom: 1px solid var(--border);
+      font-size: 13px;
+    }
+
+    .popover-panel.open {
+      display: flex;
+    }
+
+    .popover-panel label {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      color: var(--text-muted);
+    }
+
+    .popover-panel input[type="number"],
+    .popover-panel input[type="text"] {
+      background-color: var(--bg-editor);
+      color: var(--text-main);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 4px 8px;
+      font-size: 13px;
+      outline: none;
+    }
+
+    .popover-panel input[type="number"] {
+      width: 64px;
+    }
+
+    .popover-panel input[type="text"] {
+      width: 250px;
+    }
+
+    .btn-primary {
+      background-color: var(--accent);
+      color: #ffffff;
+      border: 1px solid #60a5fa;
+      border-radius: 6px;
+      padding: 5px 11px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .btn-primary:hover {
+      background-color: var(--accent-hover);
+    }
+
+    .editor-area {
+      min-height: 360px;
+      max-height: 540px;
+      overflow-y: auto;
+      padding: 18px 20px;
+      background-color: var(--bg-editor);
+      color: var(--text-main);
+      font-size: 16px;
+      line-height: 1.7;
+      outline: none;
+      word-break: break-word;
+    }
+
+    .editor-area:empty::before {
+      content: attr(data-placeholder);
+      color: #7c97be;
+      pointer-events: none;
+    }
+
+    .editor-area h1, .editor-area h2, .editor-area h3 {
+      color: #ffffff;
+      margin: 0.7em 0 0.4em;
+    }
+
+    .editor-area p {
+      margin: 0.4em 0;
+    }
+
+    .editor-area a {
+      color: #60a5fa;
+      text-decoration: underline;
+    }
+
+    .editor-area blockquote {
+      margin: 12px 0;
+      padding: 10px 14px;
+      border-left: 4px solid var(--accent);
+      background-color: rgba(59, 130, 246, 0.12);
+      color: #e2e8f0;
+      border-radius: 0 6px 6px 0;
+    }
+
+    .editor-area table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 14px 0;
+      background-color: #0d2140;
+      color: #ffffff;
+    }
+
+    .editor-area th,
+    .editor-area td {
+      border: 1px solid #2b5490;
+      padding: 8px 10px;
+      min-width: 60px;
+      text-align: left;
+    }
+
+    .editor-area th {
+      background-color: #16386b;
+      font-weight: 700;
+    }
+
+    .editor-area img {
+      max-width: 100%;
+      height: auto;
+      border-radius: 6px;
+      margin: 8px 0;
+      border: 1px solid var(--border);
+    }
+
+    .source-area {
+      display: none;
+      width: 100%;
+      min-height: 360px;
+      max-height: 540px;
+      padding: 16px;
+      background-color: #050e1d;
+      color: #e2e8f0;
+      border: none;
+      font-family: "Consolas", "Courier New", monospace;
+      font-size: 13px;
+      line-height: 1.5;
+      resize: vertical;
+      outline: none;
+    }
+
+    .status-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 7px 12px;
+      background-color: var(--bg-toolbar);
+      border-top: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .sync-badge {
+      font-weight: 600;
+      color: var(--success);
+    }
+
+    .sync-badge.pending {
+      color: var(--warning);
+    }
+  </style>
+</head>
+<body>
+  <div class="editor-shell" id="editorShell">
+    <!-- 에디터 툴바 -->
+    <div class="toolbar">
+      <div class="toolbar-group">
+        <button type="button" class="tb-btn" title="실행 취소" onclick="runCmd('undo')">↩</button>
+        <button type="button" class="tb-btn" title="다시 실행" onclick="runCmd('redo')">↪</button>
+      </div>
+
+      <div class="toolbar-group">
+        <select class="tb-select" id="blockSelect" title="문단 서식" onchange="applyBlock(this.value)">
+          <option value="P">본문 (P)</option>
+          <option value="H1">제목 1 (H1)</option>
+          <option value="H2">제목 2 (H2)</option>
+          <option value="H3">제목 3 (H3)</option>
+          <option value="BLOCKQUOTE">인용구</option>
+        </select>
+
+        <select class="tb-select" id="fontFamilySelect" title="글자 폰트" onchange="applyFontFamily(this.value)">
+          <option value="">폰트 선택</option>
+          <option value="Malgun Gothic, sans-serif">맑은 고딕</option>
+          <option value="Nanum Gothic, sans-serif">나눔고딕</option>
+          <option value="Arial, sans-serif">Arial</option>
+          <option value="Georgia, serif">Georgia</option>
+          <option value="Times New Roman, serif">Times New Roman</option>
+          <option value="Courier New, monospace">Courier New</option>
+          <option value="Verdana, sans-serif">Verdana</option>
+        </select>
+
+        <select class="tb-select" id="fontSizeSelect" title="글자 크기" onchange="applyFontSize(this.value)">
+          <option value="">크기</option>
+          <option value="12px">12px</option>
+          <option value="14px">14px</option>
+          <option value="16px">16px</option>
+          <option value="18px">18px</option>
+          <option value="22px">22px</option>
+          <option value="28px">28px</option>
+          <option value="36px">36px</option>
+        </select>
+      </div>
+
+      <div class="toolbar-group">
+        <button type="button" class="tb-btn" title="굵게" onclick="runCmd('bold')"><b>B</b></button>
+        <button type="button" class="tb-btn" title="기울임" onclick="runCmd('italic')"><i>I</i></button>
+        <button type="button" class="tb-btn" title="밑줄" onclick="runCmd('underline')"><u>U</u></button>
+        <button type="button" class="tb-btn" title="취소선" onclick="runCmd('strikeThrough')"><s>S</s></button>
+      </div>
+
+      <div class="toolbar-group">
+        <label class="color-wrap" title="글자 색상">
+          <span>글자색</span>
+          <input type="color" id="foreColorPicker" value="#ffffff" onchange="applyForeColor(this.value)" />
+        </label>
+        <div class="swatch-row" title="빠른 글자색">
+          <button type="button" class="swatch" style="background:#ffffff" onclick="applyForeColor('#ffffff')"></button>
+          <button type="button" class="swatch" style="background:#60a5fa" onclick="applyForeColor('#60a5fa')"></button>
+          <button type="button" class="swatch" style="background:#34d399" onclick="applyForeColor('#34d399')"></button>
+          <button type="button" class="swatch" style="background:#fbbf24" onclick="applyForeColor('#fbbf24')"></button>
+          <button type="button" class="swatch" style="background:#f87171" onclick="applyForeColor('#f87171')"></button>
+        </div>
+        <label class="color-wrap" title="배경 강조색">
+          <span>배경색</span>
+          <input type="color" id="hiliteColorPicker" value="#1e3a8a" onchange="applyHiliteColor(this.value)" />
+        </label>
+      </div>
+
+      <div class="toolbar-group">
+        <button type="button" class="tb-btn" title="왼쪽 정렬" onclick="runCmd('justifyLeft')">좌</button>
+        <button type="button" class="tb-btn" title="가운데 정렬" onclick="runCmd('justifyCenter')">중</button>
+        <button type="button" class="tb-btn" title="오른쪽 정렬" onclick="runCmd('justifyRight')">우</button>
+        <button type="button" class="tb-btn" title="글머리 기호" onclick="runCmd('insertUnorderedList')">• 목록</button>
+        <button type="button" class="tb-btn" title="번호 목록" onclick="runCmd('insertOrderedList')">1. 목록</button>
+        <button type="button" class="tb-btn" title="구분선" onclick="runCmd('insertHorizontalRule')">―</button>
+      </div>
+
+      <div class="toolbar-group">
+        <button type="button" class="tb-btn" id="btnTablePopover" onclick="togglePopover('tablePopover')">📊 표 삽입</button>
+        <button type="button" class="tb-btn" onclick="triggerImageUpload()">🖼️ 그림 파일</button>
+        <button type="button" class="tb-btn" id="btnImageUrlPopover" onclick="togglePopover('imageUrlPopover')">🔗 그림 URL</button>
+        <button type="button" class="tb-btn" id="btnLinkPopover" onclick="togglePopover('linkPopover')">🌐 링크</button>
+        <button type="button" class="tb-btn" title="서식 지우기" onclick="runCmd('removeFormat')">서식제거</button>
+      </div>
+
+      <div class="toolbar-group">
+        <button type="button" class="tb-btn" id="btnSourceToggle" onclick="toggleSourceMode()">&lt;/&gt; HTML</button>
+        <button type="button" class="btn-primary" onclick="syncNow(true)">✓ 반영</button>
+      </div>
+    </div>
+
+    <!-- 표 삽입 팝오버 -->
+    <div class="popover-panel" id="tablePopover">
+      <label>행(Rows): <input type="number" id="tableRows" min="1" max="20" value="3" /></label>
+      <label>열(Cols): <input type="number" id="tableCols" min="1" max="12" value="3" /></label>
+      <label><input type="checkbox" id="tableHeader" checked /> 헤더 행 포함</label>
+      <button type="button" class="btn-primary" onclick="insertTable()">표 삽입하기</button>
+      <button type="button" class="tb-btn" onclick="closePopovers()">닫기</button>
+    </div>
+
+    <!-- 그림 URL 삽입 팝오버 -->
+    <div class="popover-panel" id="imageUrlPopover">
+      <label>이미지 URL: <input type="text" id="imageUrlInput" placeholder="https://example.com/image.png" /></label>
+      <button type="button" class="btn-primary" onclick="insertImageByUrl()">삽입</button>
+      <button type="button" class="tb-btn" onclick="closePopovers()">닫기</button>
+    </div>
+
+    <!-- 링크 삽입 팝오버 -->
+    <div class="popover-panel" id="linkPopover">
+      <label>링크 URL: <input type="text" id="linkUrlInput" placeholder="https://..." /></label>
+      <button type="button" class="btn-primary" onclick="insertLink()">적용</button>
+      <button type="button" class="tb-btn" onclick="closePopovers()">닫기</button>
+    </div>
+
+    <!-- 숨겨진 로컬 이미지 업로더 -->
+    <input type="file" id="imageFileInput" accept="image/*" style="display:none" onchange="handleImageFile(event)" />
+
+    <!-- 리치 텍스트 본문 -->
+    <div
+      id="editor"
+      class="editor-area"
+      contenteditable="true"
+      data-placeholder="여기에 블로그 내용을 작성하세요. 폰트, 크기, 색상, 표, 이미지를 자유롭게 넣을 수 있습니다."
+    ></div>
+
+    <!-- HTML 소스 편집창 -->
+    <textarea id="sourceArea" class="source-area" spellcheck="false"></textarea>
+
+    <!-- 하단 상태 바 -->
+    <div class="status-bar">
+      <span id="charCount">글자 수: 0자</span>
+      <span id="syncBadge" class="sync-badge">✓ 준비됨</span>
+    </div>
+  </div>
+
+  <script>
+    const editor = document.getElementById("editor");
+    const sourceArea = document.getElementById("sourceArea");
+    const syncBadge = document.getElementById("syncBadge");
+    const charCount = document.getElementById("charCount");
+
+    let lastEditorId = null;
+    let savedSelection = null;
+    let debounceTimer = null;
+    let isSourceMode = false;
+
+    // -------------------------------------------------------------------------
+    // Streamlit Bidirectional Component v1 통신 헬퍼
+    // -------------------------------------------------------------------------
+    function sendToStreamlit(type, data) {
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage(
+          Object.assign({ isStreamlitMessage: true, type: type }, data || {}),
+          "*"
+        );
+      }
+    }
+
+    function updateFrameHeight() {
+      const shell = document.getElementById("editorShell");
+      const height = Math.max(480, (shell ? shell.scrollHeight : document.body.scrollHeight) + 12);
+      sendToStreamlit("streamlit:setFrameHeight", { height: height });
+    }
+
+    function getCurrentHtml() {
+      if (isSourceMode) {
+        return sourceArea.value;
+      }
+      return editor.innerHTML;
+    }
+
+    function updateCharCount() {
+      const text = (editor.innerText || "").replace(/\s+/g, " ").trim();
+      charCount.textContent = "글자 수: " + text.length + "자";
+    }
+
+    function markPending() {
+      syncBadge.textContent = "● 입력 중...";
+      syncBadge.classList.add("pending");
+    }
+
+    function syncNow(immediate) {
+      if (debounceTimer) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
+      const html = getCurrentHtml();
+      updateCharCount();
+      sendToStreamlit("streamlit:setComponentValue", {
+        dataType: "json",
+        value: html
+      });
+      syncBadge.textContent = immediate ? "✓ 반영 완료" : "✓ 동기화됨";
+      syncBadge.classList.remove("pending");
+    }
+
+    function scheduleSync() {
+      markPending();
+      updateCharCount();
+      if (debounceTimer) {
+        clearTimeout(debounceTimer);
+      }
+      debounceTimer = setTimeout(function () {
+        syncNow(false);
+      }, 450);
+    }
+
+    // -------------------------------------------------------------------------
+    // 선택 영역 저장/복구 (팝오버/툴바 클릭 시 커서 위치 유지)
+    // -------------------------------------------------------------------------
+    function saveSelection() {
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount > 0) {
+        const range = sel.getRangeAt(0);
+        if (editor.contains(range.commonAncestorContainer)) {
+          savedSelection = range.cloneRange();
+        }
+      }
+    }
+
+    function restoreSelection() {
+      editor.focus();
+      if (savedSelection) {
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(savedSelection);
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // 서식 명령 실행
+    // -------------------------------------------------------------------------
+    function runCmd(command, value) {
+      if (isSourceMode) return;
+      restoreSelection();
+      document.execCommand(command, false, value || null);
+      saveSelection();
+      syncNow(false);
+    }
+
+    function applyBlock(tag) {
+      if (isSourceMode) return;
+      restoreSelection();
+      document.execCommand("formatBlock", false, "<" + tag + ">");
+      saveSelection();
+      syncNow(false);
+    }
+
+    function applyFontFamily(font) {
+      if (!font || isSourceMode) return;
+      restoreSelection();
+      document.execCommand("fontName", false, font);
+      saveSelection();
+      syncNow(false);
+    }
+
+    function applyFontSize(pxValue) {
+      if (!pxValue || isSourceMode) return;
+      restoreSelection();
+      // execCommand('fontSize', '7') 후 생성된 <font size="7">를 인라인 px span으로 변환
+      document.execCommand("fontSize", false, "7");
+      const fonts = editor.querySelectorAll('font[size="7"]');
+      fonts.forEach(function (el) {
+        const span = document.createElement("span");
+        span.style.fontSize = pxValue;
+        while (el.firstChild) {
+          span.appendChild(el.firstChild);
+        }
+        el.parentNode.replaceChild(span, el);
+      });
+      saveSelection();
+      syncNow(false);
+    }
+
+    function applyForeColor(color) {
+      if (isSourceMode) return;
+      document.getElementById("foreColorPicker").value = color;
+      restoreSelection();
+      document.execCommand("foreColor", false, color);
+      saveSelection();
+      syncNow(false);
+    }
+
+    function applyHiliteColor(color) {
+      if (isSourceMode) return;
+      restoreSelection();
+      if (!document.execCommand("hiliteColor", false, color)) {
+        document.execCommand("backColor", false, color);
+      }
+      saveSelection();
+      syncNow(false);
+    }
+
+    // -------------------------------------------------------------------------
+    // 팝오버, 표 삽입, 그림 삽입, 링크 삽입
+    // -------------------------------------------------------------------------
+    function closePopovers() {
+      document.querySelectorAll(".popover-panel").forEach(function (panel) {
+        panel.classList.remove("open");
+      });
+      updateFrameHeight();
+    }
+
+    function togglePopover(id) {
+      saveSelection();
+      const target = document.getElementById(id);
+      const wasOpen = target.classList.contains("open");
+      closePopovers();
+      if (!wasOpen) {
+        target.classList.add("open");
+      }
+      updateFrameHeight();
+    }
+
+    function insertHtmlAtCursor(html) {
+      if (isSourceMode) {
+        sourceArea.value += html;
+        syncNow(false);
+        return;
+      }
+      restoreSelection();
+      if (!document.execCommand("insertHTML", false, html)) {
+        editor.innerHTML += html;
+      }
+      saveSelection();
+      syncNow(false);
+      updateFrameHeight();
+    }
+
+    function insertTable() {
+      const rows = Math.max(1, Math.min(20, parseInt(document.getElementById("tableRows").value || "3", 10)));
+      const cols = Math.max(1, Math.min(12, parseInt(document.getElementById("tableCols").value || "3", 10)));
+      const withHeader = document.getElementById("tableHeader").checked;
+
+      let html = '<table><tbody>';
+      for (let r = 0; r < rows; r++) {
+        html += "<tr>";
+        for (let c = 0; c < cols; c++) {
+          if (withHeader && r === 0) {
+            html += "<th>제목 " + (c + 1) + "</th>";
+          } else {
+            html += "<td>내용</td>";
+          }
+        }
+        html += "</tr>";
+      }
+      html += "</tbody></table><p><br></p>";
+
+      insertHtmlAtCursor(html);
+      closePopovers();
+    }
+
+    function triggerImageUpload() {
+      saveSelection();
+      document.getElementById("imageFileInput").click();
+    }
+
+    function handleImageFile(event) {
+      const file = event.target.files && event.target.files[0];
+      if (!file) return;
+
+      const reader = new FileReader();
+      reader.onload = function (loadEvt) {
+        const img = new Image();
+        img.onload = function () {
+          // 대용량 이미지는 최대 폭 900px로 리사이즈하여 JSON 파일 크기 최적화
+          const maxWidth = 900;
+          let width = img.width;
+          let height = img.height;
+          if (width > maxWidth) {
+            height = Math.round((height * maxWidth) / width);
+            width = maxWidth;
+          }
+          const canvas = document.createElement("canvas");
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext("2d");
+          ctx.drawImage(img, 0, 0, width, height);
+          const dataUrl = canvas.toDataURL(file.type === "image/png" ? "image/png" : "image/jpeg", 0.88);
+          insertHtmlAtCursor('<p><img src="' + dataUrl + '" alt="' + file.name.replace(/"/g, "") + '" /></p>');
+        };
+        img.src = loadEvt.target.result;
+      };
+      reader.readAsDataURL(file);
+      event.target.value = "";
+    }
+
+    function insertImageByUrl() {
+      const url = (document.getElementById("imageUrlInput").value || "").trim();
+      if (!url) return;
+      const safeUrl = url.replace(/"/g, "&quot;");
+      insertHtmlAtCursor('<p><img src="' + safeUrl + '" alt="삽입 이미지" /></p>');
+      document.getElementById("imageUrlInput").value = "";
+      closePopovers();
+    }
+
+    function insertLink() {
+      const url = (document.getElementById("linkUrlInput").value || "").trim();
+      if (!url) return;
+      restoreSelection();
+      const sel = window.getSelection();
+      if (sel && sel.toString().length > 0) {
+        document.execCommand("createLink", false, url);
+      } else {
+        const safeUrl = url.replace(/"/g, "&quot;");
+        insertHtmlAtCursor('<a href="' + safeUrl + '" target="_blank" rel="noopener">' + safeUrl + "</a>");
+      }
+      document.getElementById("linkUrlInput").value = "";
+      closePopovers();
+      syncNow(false);
+    }
+
+    function toggleSourceMode() {
+      const btn = document.getElementById("btnSourceToggle");
+      if (!isSourceMode) {
+        sourceArea.value = editor.innerHTML;
+        editor.style.display = "none";
+        sourceArea.style.display = "block";
+        btn.classList.add("active");
+        isSourceMode = true;
+      } else {
+        editor.innerHTML = sourceArea.value;
+        sourceArea.style.display = "none";
+        editor.style.display = "block";
+        btn.classList.remove("active");
+        isSourceMode = false;
+      }
+      syncNow(false);
+      updateFrameHeight();
+    }
+
+    // -------------------------------------------------------------------------
+    // 이벤트 바인딩 및 Streamlit Render 수신
+    // -------------------------------------------------------------------------
+    editor.addEventListener("input", scheduleSync);
+    editor.addEventListener("keyup", saveSelection);
+    editor.addEventListener("mouseup", saveSelection);
+    editor.addEventListener("blur", function () {
+      saveSelection();
+      syncNow(false);
+    });
+
+    sourceArea.addEventListener("input", scheduleSync);
+    sourceArea.addEventListener("blur", function () {
+      syncNow(false);
+    });
+
+    window.addEventListener("message", function (event) {
+      if (!event.data || event.data.type !== "streamlit:render") return;
+      const args = event.data.args || {};
+      const incomingId = args.editor_id || "default";
+
+      // 새 에디터 세션(글쓰기/수정 전환)일 때만 초기 HTML 주입하여 입력 중 커서 초기화 방지
+      if (incomingId !== lastEditorId) {
+        lastEditorId = incomingId;
+        const initialHtml = args.initial_html || "";
+        editor.innerHTML = initialHtml;
+        sourceArea.value = initialHtml;
+        if (args.placeholder) {
+          editor.setAttribute("data-placeholder", args.placeholder);
+        }
+        updateCharCount();
+        syncBadge.textContent = "✓ 준비됨";
+        syncBadge.classList.remove("pending");
+      }
+      updateFrameHeight();
+    });
+
+    window.addEventListener("load", function () {
+      sendToStreamlit("streamlit:componentReady", { apiVersion: 1 });
+      updateCharCount();
+      updateFrameHeight();
+    });
+
+    window.addEventListener("resize", updateFrameHeight);
+  </script>
+</body>
+</html>

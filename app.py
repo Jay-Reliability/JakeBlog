@@ -1,0 +1,1529 @@
+"""
+Jake's Blog — Streamlit 기반 풀스택 개인 블로그 애플리케이션
+=============================================================
+- 테마: Dark Blue 배경 + White 고대비 텍스트
+- 인증: 회원가입, 로그인, 관리자 초기 계정(admin / jake2026), 비밀번호 변경
+- 게시판: 10개 카테고리, 제목/내용 검색, 연도 필터, 조회수, 댓글(비로그인 포함)
+- 에디터: JakeBlog.html 양방향 커스텀 WYSIWYG 컴포넌트 + 다중 첨부파일 업로드
+- 저장소: 연도별 JSON 분할 저장 (data/JakeBlog_YYYY.json) + 확장 가능한 스토리지 구조
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import html as html_lib
+import json
+import os
+import re
+import secrets
+import smtplib
+import tempfile
+import uuid
+from abc import ABC, abstractmethod
+from datetime import datetime
+from email.message import EmailMessage
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+import streamlit as st
+import streamlit.components.v1 as components
+
+
+# =============================================================================
+# 1. 전역 상수 및 경로 설정
+# =============================================================================
+APP_TITLE = "Jake's Blog"
+CATEGORIES = [
+    "과학",
+    "철학",
+    "인문학",
+    "경제",
+    "음악",
+    "역사",
+    "여행",
+    "건강",
+    "시사이슈",
+    "낙서장",
+]
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = BASE_DIR / "data"
+USERS_FILE = DATA_DIR / "users.json"
+POST_FILE_PREFIX = "JakeBlog_"
+EDITOR_HTML_PATH = BASE_DIR / "JakeBlog.html"
+
+DEFAULT_ADMIN_ID = "admin"
+DEFAULT_ADMIN_PW = "jake2026"
+
+
+# =============================================================================
+# 2. 데이터 영속성 및 연도별 JSON 분할 저장소 레이어 (확장 가능 아키텍처)
+# =============================================================================
+# [중요 — Streamlit Community Cloud 데이터 영속성 가이드]
+# Streamlit Community Cloud는 컨테이너 기반의 임시 파일 시스템(Ephemeral FS)을
+# 사용하므로, 앱이 재부팅(Sleep 후 재시작)되거나 GitHub에서 재배포되면 로컬 디스크의
+# `data/*.json` 변경 사항이 초기화될 수 있습니다.
+#
+# 이를 영구적으로 보존하기 위한 확장 방안은 두 가지입니다:
+#   1) GitHub Repository 자동 커밋 연동:
+#      아래 `BaseBlogStorage`를 상속한 `GitHubJSONStorage` 클래스를 구현하여,
+#      `save_post` / `delete_post` 호출 시 PyGithub 또는 GitHub REST API
+#      (`st.secrets["GITHUB_TOKEN"]`)로 `data/JakeBlog_YYYY.json` 파일을
+#      원격 저장소에 직접 커밋합니다.
+#   2) 외부 데이터베이스(Supabase / PostgreSQL) 연동:
+#      `SupabaseStorage(BaseBlogStorage)`를 구현하고 `supabase` 라이브러리와
+#      `st.secrets["SUPABASE_URL"]`, `st.secrets["SUPABASE_KEY"]`를 연결하면
+#      파일 시스템 제약 없이 실시간 영구 저장 및 동시성 제어가 가능합니다.
+#
+# 본 애플리케이션은 로컬/파일 기반 연도별 JSON 분할 방식을 기본 구현으로 제공하되,
+# 추후 위 백엔드로 손쉽게 교체할 수 있도록 추상 인터페이스(`BaseBlogStorage`)로 분리했습니다.
+# =============================================================================
+
+
+class BaseBlogStorage(ABC):
+    """블로그 데이터 저장소 추상 베이스 클래스 (JSON / GitHub / Supabase 확장용)."""
+
+    @abstractmethod
+    def load_all_posts(self) -> list[dict[str, Any]]:
+        """모든 게시물을 최신순으로 불러옵니다."""
+
+    @abstractmethod
+    def save_post(self, post: dict[str, Any]) -> None:
+        """게시물을 저장(신규 생성 또는 수정)합니다."""
+
+    @abstractmethod
+    def delete_post(self, post_id: str, year: int) -> bool:
+        """특정 연도 저장소에서 게시물을 삭제합니다."""
+
+    @abstractmethod
+    def load_users(self) -> dict[str, dict[str, Any]]:
+        """사용자 계정 사전을 불러옵니다."""
+
+    @abstractmethod
+    def save_users(self, users: dict[str, dict[str, Any]]) -> None:
+        """사용자 계정 사전을 저장합니다."""
+
+
+def _atomic_write_json(path: Path, payload: Any) -> None:
+    """임시 파일 작성 후 교체(os.replace)하여 JSON 손상을 방지합니다."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp_", suffix=".json")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            json.dump(payload, fp, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _read_json_safe(path: Path, default: Any) -> Any:
+    """JSON 파일을 안전하게 읽으며, 없거나 비어 있으면 기본값을 반환합니다."""
+    if not path.exists():
+        return default
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+        if not text:
+            return default
+        return json.loads(text)
+    except (json.JSONDecodeError, OSError):
+        return default
+
+
+def extract_post_year(post: dict[str, Any]) -> int:
+    """게시물의 작성 연도를 추출하여 연도별 JSON 파일 분할 키로 사용합니다."""
+    if isinstance(post.get("year"), int):
+        return post["year"]
+    created_at = str(post.get("created_at", ""))
+    match = re.match(r"^(\d{4})", created_at)
+    if match:
+        return int(match.group(1))
+    return datetime.now().year
+
+
+@st.cache_data(show_spinner=False)
+def _cached_load_yearly_posts(data_dir_str: str) -> list[dict[str, Any]]:
+    """
+    `data/JakeBlog_*.json` 파일을 모두 스캔해 병합 후 최신순으로 반환합니다.
+    - 게시물 수가 증가해도 연도별로 파일이 분할되므로 쓰기 I/O 부담이 분산됩니다.
+    - 쓰기/수정/삭제 발생 시 `invalidate_post_cache()`로 캐시를 즉시 무효화합니다.
+    """
+    data_dir = Path(data_dir_str)
+    if not data_dir.exists():
+        return []
+
+    all_posts: list[dict[str, Any]] = []
+    for json_file in sorted(data_dir.glob(f"{POST_FILE_PREFIX}*.json")):
+        records = _read_json_safe(json_file, default=[])
+        if isinstance(records, list):
+            for item in records:
+                if isinstance(item, dict) and item.get("id"):
+                    item.setdefault("year", extract_post_year(item))
+                    item.setdefault("comments", [])
+                    item.setdefault("attachments", [])
+                    item.setdefault("views", 0)
+                    all_posts.append(item)
+
+    all_posts.sort(key=lambda p: str(p.get("created_at", "")), reverse=True)
+    return all_posts
+
+
+def invalidate_post_cache() -> None:
+    """게시물 캐시를 초기화하여 다음 조회 시 최신 JSON 데이터를 반영합니다."""
+    _cached_load_yearly_posts.clear()
+
+
+class YearlyJSONStorage(BaseBlogStorage):
+    """연도별 JSON 파일(`data/JakeBlog_YYYY.json`) 기반 로컬 스토리지 구현체."""
+
+    def __init__(self, data_dir: Path = DATA_DIR, users_file: Path = USERS_FILE) -> None:
+        self.data_dir = data_dir
+        self.users_file = users_file
+
+    def get_year_file_path(self, year: int) -> Path:
+        return self.data_dir / f"{POST_FILE_PREFIX}{year}.json"
+
+    def list_year_files(self) -> list[Path]:
+        if not self.data_dir.exists():
+            return []
+        return sorted(self.data_dir.glob(f"{POST_FILE_PREFIX}*.json"), reverse=True)
+
+    def load_year_posts(self, year: int) -> list[dict[str, Any]]:
+        path = self.get_year_file_path(year)
+        data = _read_json_safe(path, default=[])
+        return data if isinstance(data, list) else []
+
+    def load_all_posts(self) -> list[dict[str, Any]]:
+        # 캐시 객체 오염 방지를 위해 복사본 반환
+        cached = _cached_load_yearly_posts(str(self.data_dir))
+        return [dict(item) for item in cached]
+
+    def get_post_by_id(self, post_id: str) -> dict[str, Any] | None:
+        for post in self.load_all_posts():
+            if post.get("id") == post_id:
+                return post
+        return None
+
+    def save_post(self, post: dict[str, Any]) -> None:
+        year = extract_post_year(post)
+        post["year"] = year
+        year_file = self.get_year_file_path(year)
+        posts = self.load_year_posts(year)
+
+        updated = False
+        for idx, existing in enumerate(posts):
+            if existing.get("id") == post.get("id"):
+                posts[idx] = post
+                updated = True
+                break
+        if not updated:
+            posts.insert(0, post)
+
+        posts.sort(key=lambda p: str(p.get("created_at", "")), reverse=True)
+        _atomic_write_json(year_file, posts)
+        invalidate_post_cache()
+
+    def delete_post(self, post_id: str, year: int) -> bool:
+        year_file = self.get_year_file_path(year)
+        posts = self.load_year_posts(year)
+        remaining = [p for p in posts if p.get("id") != post_id]
+        if len(remaining) == len(posts):
+            return False
+        _atomic_write_json(year_file, remaining)
+        invalidate_post_cache()
+        return True
+
+    def increment_views(self, post_id: str, year: int) -> int | None:
+        year_file = self.get_year_file_path(year)
+        posts = self.load_year_posts(year)
+        for idx, item in enumerate(posts):
+            if item.get("id") == post_id:
+                new_views = int(item.get("views", 0)) + 1
+                item["views"] = new_views
+                posts[idx] = item
+                _atomic_write_json(year_file, posts)
+                invalidate_post_cache()
+                return new_views
+        return None
+
+    def add_comment(self, post_id: str, year: int, comment: dict[str, Any]) -> bool:
+        year_file = self.get_year_file_path(year)
+        posts = self.load_year_posts(year)
+        for idx, item in enumerate(posts):
+            if item.get("id") == post_id:
+                comments = list(item.get("comments", []))
+                comments.append(comment)
+                item["comments"] = comments
+                posts[idx] = item
+                _atomic_write_json(year_file, posts)
+                invalidate_post_cache()
+                return True
+        return False
+
+    def delete_comment(self, post_id: str, year: int, comment_id: str) -> bool:
+        year_file = self.get_year_file_path(year)
+        posts = self.load_year_posts(year)
+        for idx, item in enumerate(posts):
+            if item.get("id") == post_id:
+                comments = list(item.get("comments", []))
+                filtered = [c for c in comments if c.get("id") != comment_id]
+                if len(filtered) == len(comments):
+                    return False
+                item["comments"] = filtered
+                posts[idx] = item
+                _atomic_write_json(year_file, posts)
+                invalidate_post_cache()
+                return True
+        return False
+
+    def load_users(self) -> dict[str, dict[str, Any]]:
+        data = _read_json_safe(self.users_file, default={})
+        return data if isinstance(data, dict) else {}
+
+    def save_users(self, users: dict[str, dict[str, Any]]) -> None:
+        _atomic_write_json(self.users_file, users)
+
+
+# 전역 스토리지 인스턴스 (향후 GitHubJSONStorage 또는 SupabaseStorage로 교체 가능)
+STORAGE = YearlyJSONStorage()
+
+
+# =============================================================================
+# 3. 인증, 보안 및 HTML 유틸리티
+# =============================================================================
+
+
+def hash_password(password: str, salt: str | None = None) -> tuple[str, str]:
+    """PBKDF2-HMAC-SHA256으로 비밀번호를 안전하게 해싱합니다."""
+    used_salt = salt or secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        used_salt.encode("utf-8"),
+        120_000,
+    )
+    return dk.hex(), used_salt
+
+
+def verify_password(password: str, stored_hash: str, salt: str) -> bool:
+    """상수 시간 비교로 비밀번호 일치 여부를 검증합니다."""
+    computed, _ = hash_password(password, salt=salt)
+    return hmac.compare_digest(computed, stored_hash)
+
+
+def ensure_initial_data(storage: YearlyJSONStorage = STORAGE) -> None:
+    """
+    초기 실행 시 관리자 계정(admin / jake2026)과 연도별 샘플 게시물
+    (JakeBlog_2025.json, JakeBlog_2026.json)이 없으면 자동 생성합니다.
+    """
+    storage.data_dir.mkdir(parents=True, exist_ok=True)
+
+    users = storage.load_users()
+    if DEFAULT_ADMIN_ID not in users:
+        pw_hash, salt = hash_password(DEFAULT_ADMIN_PW)
+        users[DEFAULT_ADMIN_ID] = {
+            "password_hash": pw_hash,
+            "salt": salt,
+            "role": "admin",
+            "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        storage.save_users(users)
+
+    if not storage.list_year_files():
+        sample_posts = [
+            {
+                "id": "post_2025_001",
+                "category": "철학",
+                "title": "사유의 깊이를 기록하는 아카이브를 시작하며",
+                "content_html": (
+                    "<h2>기록이 사유를 만든다</h2>"
+                    "<p>과거의 생각을 기록으로 남기면, 현재의 나와 대화할 수 있는 소중한 다리가 됩니다.</p>"
+                    "<blockquote>좋은 질문 하나가 백 개의 성급한 답보다 낫다.</blockquote>"
+                    "<p>이 글은 <strong>2025년 연도별 분할 파일(JakeBlog_2025.json)</strong> 동작 예시입니다.</p>"
+                ),
+                "author": DEFAULT_ADMIN_ID,
+                "created_at": "2025-11-18 10:15:00",
+                "updated_at": "2025-11-18 10:15:00",
+                "year": 2025,
+                "views": 42,
+                "attachments": [],
+                "comments": [
+                    {
+                        "id": "cmt_init_1",
+                        "author": "방문자",
+                        "content": "멋진 블로그 개설을 축하합니다!",
+                        "created_at": "2025-11-19 09:00:00",
+                    }
+                ],
+            },
+            {
+                "id": "post_2026_001",
+                "category": "과학",
+                "title": "Jake's Blog에 오신 것을 환영합니다 (연도별 JSON & WYSIWYG 안내)",
+                "content_html": (
+                    "<h2>Jake's Blog 주요 기능 소개</h2>"
+                    "<p>이 블로그는 <span style='color:#60a5fa;'><b>Dark Blue 테마</b></span>와 "
+                    "<b>연도별 분할 JSON 저장소</b>를 기반으로 동작합니다.</p>"
+                    "<table><thead><tr><th>기능</th><th>설명</th></tr></thead>"
+                    "<tbody><tr><td>WYSIWYG 에디터</td><td>폰트, 크기, 색상, 표, 이미지 삽입 및 HTML 소스 편집 지원</td></tr>"
+                    "<tr><td>연도별 저장</td><td><code>JakeBlog_2025.json</code>, <code>JakeBlog_2026.json</code> 자동 분할</td></tr>"
+                    "<tr><td>권한 제어</td><td>작성자 본인만 수정/삭제 가능, 비로그인 방문자도 읽기 및 댓글 작성 가능</td></tr></tbody></table>"
+                ),
+                "author": DEFAULT_ADMIN_ID,
+                "created_at": "2026-03-10 14:30:00",
+                "updated_at": "2026-03-10 14:30:00",
+                "year": 2026,
+                "views": 15,
+                "attachments": [],
+                "comments": [],
+            },
+            {
+                "id": "post_2026_002",
+                "category": "낙서장",
+                "title": "자유롭게 생각과 메모를 남기는 공간",
+                "content_html": (
+                    "<p>우측 상단 <b>회원가입</b>으로 새 계정을 만들거나, "
+                    "관리자 계정(<code>admin</code>)으로 로그인해 직접 글을 작성해 보세요.</p>"
+                    "<p>비로그인 상태에서도 모든 글을 읽고 아래 댓글란에 의견을 남길 수 있습니다.</p>"
+                ),
+                "author": DEFAULT_ADMIN_ID,
+                "created_at": "2026-06-01 18:20:00",
+                "updated_at": "2026-06-01 18:20:00",
+                "year": 2026,
+                "views": 8,
+                "attachments": [],
+                "comments": [],
+            },
+        ]
+        for post in sample_posts:
+            storage.save_post(post)
+
+
+def register_user(
+    username: str, password: str, storage: YearlyJSONStorage = STORAGE
+) -> tuple[bool, str]:
+    """신규 사용자 계정을 등록합니다."""
+    clean_id = username.strip()
+    if not clean_id:
+        return False, "아이디를 입력해 주세요."
+    if not re.match(r"^[A-Za-z0-9_.-]{3,24}$", clean_id):
+        return False, "아이디는 3~24자의 영문, 숫자, `_`, `.`, `-`만 사용할 수 있습니다."
+    if len(password) < 4:
+        return False, "비밀번호는 최소 4자 이상이어야 합니다."
+
+    users = storage.load_users()
+    if clean_id in users:
+        return False, f"'{clean_id}'는 이미 사용 중인 아이디입니다."
+
+    pw_hash, salt = hash_password(password)
+    users[clean_id] = {
+        "password_hash": pw_hash,
+        "salt": salt,
+        "role": "user",
+        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    storage.save_users(users)
+    return True, "회원가입이 완료되었습니다! 이제 로그인할 수 있습니다."
+
+
+def authenticate_user(
+    username: str, password: str, storage: YearlyJSONStorage = STORAGE
+) -> tuple[bool, str]:
+    """아이디와 비밀번호를 확인합니다."""
+    clean_id = username.strip()
+    users = storage.load_users()
+    user_record = users.get(clean_id)
+    if not user_record:
+        return False, "존재하지 않는 아이디입니다."
+    if not verify_password(password, user_record["password_hash"], user_record["salt"]):
+        return False, "비밀번호가 일치하지 않습니다."
+    return True, f"'{clean_id}'님, 환영합니다!"
+
+
+def change_password(
+    username: str,
+    current_pw: str,
+    new_pw: str,
+    storage: YearlyJSONStorage = STORAGE,
+) -> tuple[bool, str]:
+    """로그인한 사용자의 비밀번호를 변경합니다."""
+    users = storage.load_users()
+    user_record = users.get(username)
+    if not user_record:
+        return False, "사용자 정보를 찾을 수 없습니다."
+    if not verify_password(current_pw, user_record["password_hash"], user_record["salt"]):
+        return False, "현재 비밀번호가 올바르지 않습니다."
+    if len(new_pw) < 4:
+        return False, "새 비밀번호는 최소 4자 이상이어야 합니다."
+
+    new_hash, new_salt = hash_password(new_pw)
+    user_record["password_hash"] = new_hash
+    user_record["salt"] = new_salt
+    user_record["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    users[username] = user_record
+    storage.save_users(users)
+    return True, "비밀번호가 성공적으로 변경되었습니다."
+
+
+def can_edit_post(current_user: str | None, post: dict[str, Any]) -> bool:
+    """현재 로그인 사용자와 게시글 작성자 ID가 일치할 때만 수정/삭제 권한을 부여합니다."""
+    return bool(current_user and current_user == post.get("author"))
+
+
+def sanitize_html(raw_html: str) -> str:
+    """
+    WYSIWYG 서식(폰트, 크기, 색상, 표, 이미지, 링크)은 유지하되
+    XSS 위험이 있는 스크립트 태그 및 인라인 이벤트 핸들러를 제거합니다.
+    """
+    if not raw_html:
+        return ""
+    cleaned = re.sub(
+        r"<\s*(script|iframe|object|embed|form)[^>]*>.*?<\s*/\s*\1\s*>",
+        "",
+        raw_html,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    cleaned = re.sub(
+        r"<\s*(script|iframe|object|embed|form)[^>]*/?\s*>",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r"""\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)""",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r"""(href|src)\s*=\s*(["'])\s*javascript:[^"']*\2""",
+        r'\1=\2#\2',
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    return cleaned
+
+
+def strip_html(raw_html: str) -> str:
+    """검색 인덱스/요약 추출을 위해 HTML 태그를 제거한 순수 텍스트를 반환합니다."""
+    text = re.sub(r"<[^>]+>", " ", raw_html or "")
+    text = html_lib.unescape(text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def format_file_size(num_bytes: int) -> str:
+    """바이트 단위 파일 크기를 읽기 쉬운 문자열로 변환합니다."""
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    return f"{num_bytes / (1024 * 1024):.2f} MB"
+
+
+# =============================================================================
+# 4. JakeBlog.html 양방향 커스텀 컴포넌트 로더
+# =============================================================================
+
+
+@st.cache_resource(show_spinner=False)
+def get_editor_component():
+    """
+    `JakeBlog.html` 파일을 임시 컴포넌트 디렉터리에 `index.html`로 배치한 뒤
+    Streamlit Bidirectional Component로 등록하여 반환합니다.
+    (프로젝트 루트에 index.html을 추가하지 않기 위해 임시 디렉터리 사용)
+    """
+    comp_dir = Path(tempfile.gettempdir()) / "jakes_blog_wysiwyg_component"
+    comp_dir.mkdir(parents=True, exist_ok=True)
+    target_index = comp_dir / "index.html"
+
+    html_source = (
+        EDITOR_HTML_PATH.read_text(encoding="utf-8")
+        if EDITOR_HTML_PATH.exists()
+        else "<html><body><p>JakeBlog.html 파일을 찾을 수 없습니다.</p></body></html>"
+    )
+    if not target_index.exists() or target_index.read_text(encoding="utf-8") != html_source:
+        target_index.write_text(html_source, encoding="utf-8")
+
+    return components.declare_component("jake_blog_editor", path=str(comp_dir))
+
+
+def render_rich_editor(initial_html: str, editor_id: str) -> str:
+    """JakeBlog.html 에디터를 렌더링하고 실시간 동기화된 HTML 문자열을 반환합니다."""
+    editor_fn = get_editor_component()
+    result = editor_fn(
+        initial_html=initial_html,
+        editor_id=editor_id,
+        placeholder="여기에 블로그 내용을 작성하세요...",
+        key=f"wysiwyg_{editor_id}",
+        default=initial_html,
+    )
+    return result if isinstance(result, str) else initial_html
+
+
+# =============================================================================
+# 5. Dark Blue / White 커스텀 CSS 테마
+# =============================================================================
+
+
+def inject_custom_css() -> None:
+    """어두운 다크 블루(Dark Blue) 배경과 고대비 흰색(White) 텍스트 스타일을 적용합니다."""
+    st.markdown(
+        """
+        <style>
+        /* 전체 페이지 배경 및 기본 폰트/색상 */
+        html, body, [data-testid="stAppViewContainer"], .stApp {
+            background: linear-gradient(180deg, #061224 0%, #0a1c38 50%, #0d2345 100%) !important;
+            color: #ffffff !important;
+        }
+
+        [data-testid="stHeader"] {
+            background-color: rgba(6, 18, 36, 0.88) !important;
+            border-bottom: 1px solid #1b3b6f;
+        }
+
+        .block-container {
+            padding-top: 1.5rem !important;
+            padding-bottom: 3rem !important;
+            max-width: 1240px !important;
+        }
+
+        /* 일반 텍스트 요소 가독성 보장 */
+        h1, h2, h3, h4, h5, h6, p, span, label, li, div {
+            color: #ffffff;
+        }
+
+        .stCaption, [data-testid="stCaptionContainer"] p {
+            color: #bfdbfe !important;
+        }
+
+        /* 입력 위젯 (검색창, 아이디/비밀번호, 선택박스, 파일업로더) */
+        div[data-baseweb="input"] > div,
+        div[data-baseweb="textarea"] > div,
+        div[data-baseweb="select"] > div {
+            background-color: #0e2447 !important;
+            border: 1px solid #2b5490 !important;
+            color: #ffffff !important;
+            border-radius: 8px !important;
+        }
+
+        input, textarea {
+            color: #ffffff !important;
+            -webkit-text-fill-color: #ffffff !important;
+        }
+
+        input::placeholder, textarea::placeholder {
+            color: #93c5fd !important;
+            -webkit-text-fill-color: #93c5fd !important;
+            opacity: 0.8;
+        }
+
+        ul[role="listbox"], ul[role="listbox"] li {
+            background-color: #0e2447 !important;
+            color: #ffffff !important;
+        }
+
+        /* 버튼 스타일 */
+        div.stButton > button,
+        div.stDownloadButton > button,
+        div.stLinkButton > a {
+            background-color: #13315e !important;
+            color: #ffffff !important;
+            border: 1px solid #2c5aa0 !important;
+            border-radius: 8px !important;
+            font-weight: 600 !important;
+            transition: all 0.15s ease !important;
+        }
+
+        div.stButton > button:hover,
+        div.stDownloadButton > button:hover,
+        div.stLinkButton > a:hover {
+            background-color: #1d498a !important;
+            border-color: #60a5fa !important;
+            color: #ffffff !important;
+        }
+
+        div.stButton > button[kind="primary"] {
+            background-color: #2563eb !important;
+            border-color: #60a5fa !important;
+            color: #ffffff !important;
+        }
+
+        div.stButton > button[kind="primary"]:hover {
+            background-color: #1d4ed8 !important;
+        }
+
+        div.stButton > button:disabled {
+            background-color: #0b1b34 !important;
+            color: #64748b !important;
+            border-color: #1e3557 !important;
+            opacity: 0.65 !important;
+            cursor: not-allowed !important;
+        }
+
+        /* 모달(Dialog) 및 Expander */
+        div[role="dialog"] {
+            background-color: #0b1d3a !important;
+            border: 1px solid #2b5490 !important;
+            color: #ffffff !important;
+        }
+
+        [data-testid="stExpander"] {
+            background-color: #0d2242 !important;
+            border: 1px solid #23477c !important;
+            border-radius: 8px !important;
+        }
+
+        [data-testid="stFileUploader"] section {
+            background-color: #0d2242 !important;
+            border: 1px dashed #3b82f6 !important;
+            color: #ffffff !important;
+        }
+
+        /* 커스텀 블로그 UI 카드 및 헤더 */
+        .blog-brand {
+            font-size: 1.95rem;
+            font-weight: 800;
+            letter-spacing: -0.02em;
+            color: #ffffff;
+            text-shadow: 0 2px 10px rgba(37, 99, 235, 0.45);
+            margin: 0;
+            line-height: 1.2;
+        }
+
+        .blog-subtitle {
+            font-size: 0.85rem;
+            color: #93c5fd;
+            margin-top: 2px;
+        }
+
+        .category-divider {
+            border: none;
+            border-top: 1px solid #1e3f72;
+            margin: 0.65rem 0 1.1rem 0;
+        }
+
+        .list-header-bar {
+            display: grid;
+            grid-template-columns: 5fr 1.6fr 2fr 1fr;
+            gap: 10px;
+            padding: 11px 16px;
+            background-color: #122d57;
+            border: 1px solid #28508c;
+            border-radius: 8px;
+            font-weight: 700;
+            font-size: 0.92rem;
+            color: #dbeafe;
+            margin-bottom: 8px;
+        }
+
+        .post-card {
+            background-color: #0d2142;
+            border: 1px solid #23477c;
+            border-radius: 12px;
+            padding: 24px 28px;
+            margin-top: 10px;
+            margin-bottom: 18px;
+            box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+        }
+
+        .post-badge {
+            display: inline-block;
+            background-color: #1d4ed8;
+            color: #ffffff;
+            font-size: 0.78rem;
+            font-weight: 700;
+            padding: 4px 10px;
+            border-radius: 999px;
+            margin-bottom: 10px;
+        }
+
+        .post-title {
+            font-size: 1.75rem;
+            font-weight: 800;
+            color: #ffffff;
+            margin: 4px 0 10px 0;
+            line-height: 1.35;
+        }
+
+        .post-meta {
+            font-size: 0.88rem;
+            color: #bfdbfe;
+            padding-bottom: 14px;
+            margin-bottom: 18px;
+            border-bottom: 1px solid #23477c;
+        }
+
+        .post-body {
+            font-size: 1.02rem;
+            line-height: 1.75;
+            color: #ffffff;
+            word-break: break-word;
+        }
+
+        .post-body table {
+            width: 100%;
+            border-collapse: collapse;
+            margin: 14px 0;
+            background-color: #091830;
+        }
+
+        .post-body th, .post-body td {
+            border: 1px solid #2d5898;
+            padding: 8px 12px;
+            color: #ffffff;
+        }
+
+        .post-body th {
+            background-color: #153668;
+        }
+
+        .post-body blockquote {
+            margin: 14px 0;
+            padding: 10px 16px;
+            border-left: 4px solid #3b82f6;
+            background-color: rgba(59, 130, 246, 0.14);
+            border-radius: 0 6px 6px 0;
+        }
+
+        .post-body img {
+            max-width: 100%;
+            height: auto;
+            border-radius: 8px;
+            margin: 10px 0;
+            border: 1px solid #28508c;
+        }
+
+        .post-body a {
+            color: #60a5fa;
+        }
+
+        .comment-card {
+            background-color: #0b1c38;
+            border: 1px solid #214375;
+            border-radius: 8px;
+            padding: 12px 16px;
+            margin-bottom: 10px;
+        }
+
+        .comment-header {
+            font-size: 0.85rem;
+            color: #93c5fd;
+            margin-bottom: 6px;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+# =============================================================================
+# 6. 세션 상태 및 다이얼로그(로그인 / 회원가입 / 비밀번호 변경 / 이메일 전송)
+# =============================================================================
+
+
+def init_session_state() -> None:
+    """애플리케이션 전역 세션 상태를 초기화하고 쿼리 파라미터 딥링크를 처리합니다."""
+    defaults: dict[str, Any] = {
+        "current_user": None,
+        "selected_category": CATEGORIES[0],
+        "view": "list",  # "list" | "detail" | "editor"
+        "selected_post_id": None,
+        "editor_mode": "create",  # "create" | "edit"
+        "editor_post_id": None,
+        "editor_session_token": str(uuid.uuid4()),
+        "search_query": "",
+        "search_all_categories": True,
+        "year_filter": "전체",
+        "last_viewed_post_id": None,
+        "confirm_delete_post_id": None,
+        "show_copy_box_for": None,
+    }
+    for key, val in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = val
+
+    # 공유 링크(?post_id=...)로 직접 접속한 경우 해당 게시물로 이동
+    qp_post_id = st.query_params.get("post_id")
+    if qp_post_id and st.session_state["view"] == "list" and st.session_state["selected_post_id"] != qp_post_id:
+        found = STORAGE.get_post_by_id(qp_post_id)
+        if found:
+            st.session_state["selected_category"] = found.get("category", CATEGORIES[0])
+            st.session_state["selected_post_id"] = found["id"]
+            st.session_state["view"] = "detail"
+
+
+def navigate_to_list(clear_search: bool = False) -> None:
+    st.session_state["view"] = "list"
+    st.session_state["selected_post_id"] = None
+    st.session_state["confirm_delete_post_id"] = None
+    st.session_state["show_copy_box_for"] = None
+    if clear_search:
+        st.session_state["search_query"] = ""
+    if "post_id" in st.query_params:
+        del st.query_params["post_id"]
+
+
+def navigate_to_detail(post: dict[str, Any]) -> None:
+    post_id = post["id"]
+    if st.session_state.get("last_viewed_post_id") != post_id:
+        STORAGE.increment_views(post_id, extract_post_year(post))
+        st.session_state["last_viewed_post_id"] = post_id
+
+    st.session_state["selected_post_id"] = post_id
+    st.session_state["selected_category"] = post.get("category", CATEGORIES[0])
+    st.session_state["view"] = "detail"
+    st.session_state["confirm_delete_post_id"] = None
+    st.session_state["show_copy_box_for"] = None
+    st.query_params["post_id"] = post_id
+
+
+def navigate_to_editor(mode: str, post: dict[str, Any] | None = None) -> None:
+    st.session_state["view"] = "editor"
+    st.session_state["editor_mode"] = mode
+    st.session_state["editor_post_id"] = post["id"] if post else None
+    st.session_state["editor_session_token"] = str(uuid.uuid4())
+    st.session_state["confirm_delete_post_id"] = None
+
+
+@st.dialog("🔐 로그인")
+def open_login_dialog() -> None:
+    st.caption("글 작성, 수정, 삭제를 위해 로그인하세요. (초기 관리자: `admin` / `jake2026`)")
+    with st.form("login_form"):
+        username = st.text_input("아이디", placeholder="예: admin")
+        password = st.text_input("비밀번호", type="password", placeholder="비밀번호 입력")
+        submitted = st.form_submit_button("로그인", type="primary", use_container_width=True)
+
+    if submitted:
+        ok, msg = authenticate_user(username, password)
+        if ok:
+            st.session_state["current_user"] = username.strip()
+            st.success(msg)
+            st.rerun()
+        else:
+            st.error(msg)
+
+
+@st.dialog("📝 회원가입")
+def open_register_dialog() -> None:
+    st.caption("새 방문자 계정을 생성하면 블로그 글쓰기와 내 글 관리를 이용할 수 있습니다.")
+    with st.form("register_form"):
+        new_id = st.text_input("아이디", placeholder="3~24자 영문/숫자/_, ., -")
+        new_pw = st.text_input("비밀번호", type="password", placeholder="4자 이상 입력")
+        confirm_pw = st.text_input("비밀번호 확인", type="password", placeholder="비밀번호 재입력")
+        submitted = st.form_submit_button("계정 생성", type="primary", use_container_width=True)
+
+    if submitted:
+        if new_pw != confirm_pw:
+            st.error("비밀번호와 비밀번호 확인이 일치하지 않습니다.")
+            return
+        ok, msg = register_user(new_id, new_pw)
+        if ok:
+            st.session_state["current_user"] = new_id.strip()
+            st.success(msg)
+            st.rerun()
+        else:
+            st.error(msg)
+
+
+@st.dialog("🔑 비밀번호 변경")
+def open_change_password_dialog() -> None:
+    user = st.session_state.get("current_user")
+    if not user:
+        st.warning("로그인 후 이용할 수 있습니다.")
+        return
+
+    st.caption(f"현재 로그인 계정: **{user}**")
+    with st.form("change_pw_form"):
+        current_pw = st.text_input("현재 비밀번호", type="password")
+        new_pw = st.text_input("새 비밀번호", type="password", placeholder="4자 이상")
+        confirm_pw = st.text_input("새 비밀번호 확인", type="password")
+        submitted = st.form_submit_button("비밀번호 변경", type="primary", use_container_width=True)
+
+    if submitted:
+        if new_pw != confirm_pw:
+            st.error("새 비밀번호가 일치하지 않습니다.")
+            return
+        ok, msg = change_password(user, current_pw, new_pw)
+        if ok:
+            st.success(msg)
+        else:
+            st.error(msg)
+
+
+@st.dialog("✉️ 게시물 이메일 전송")
+def open_email_dialog(post: dict[str, Any]) -> None:
+    title = post.get("title", "제목 없음")
+    author = post.get("author", "")
+    created_at = post.get("created_at", "")
+    plain_preview = strip_html(post.get("content_html", ""))[:500]
+    share_param = f"?post_id={post.get('id', '')}"
+
+    subject = f"[Jake's Blog] {title}"
+    body = (
+        f"제목: {title}\n"
+        f"작성자: {author} | 작성일: {created_at}\n"
+        f"게시물 링크 파라미터: {share_param}\n\n"
+        f"--- 본문 요약 ---\n{plain_preview}"
+    )
+
+    st.markdown("#### 1) 기본 메일 앱으로 바로 보내기")
+    mailto_url = f"mailto:?subject={quote(subject)}&body={quote(body)}"
+    st.link_button("📨 기본 이메일 클라이언트로 열기 (mailto)", mailto_url, use_container_width=True)
+
+    st.divider()
+    st.markdown("#### 2) SMTP 서버로 직접 전송")
+    smtp_secrets = {}
+    try:
+        if "smtp" in st.secrets:
+            smtp_secrets = dict(st.secrets["smtp"])
+    except Exception:
+        smtp_secrets = {}
+
+    with st.form("smtp_email_form"):
+        to_addr = st.text_input("받는 사람 이메일", placeholder="recipient@example.com")
+        smtp_host = st.text_input("SMTP 호스트", value=str(smtp_secrets.get("host", "smtp.gmail.com")))
+        smtp_port = st.number_input("SMTP 포트 (TLS)", value=int(smtp_secrets.get("port", 587)), min_value=1, max_value=65535)
+        sender_addr = st.text_input("보내는 사람 이메일", value=str(smtp_secrets.get("username", "")))
+        sender_pw = st.text_input("SMTP 앱 비밀번호", type="password", value=str(smtp_secrets.get("password", "")))
+        custom_note = st.text_area("추가 메시지 (선택)", placeholder="함께 전달할 인사말을 입력하세요.")
+        send_clicked = st.form_submit_button("지금 이메일 발송", type="primary", use_container_width=True)
+
+    if send_clicked:
+        if not to_addr.strip() or not sender_addr.strip() or not sender_pw:
+            st.error("받는 사람, 보내는 사람 이메일 및 SMTP 비밀번호를 모두 입력해 주세요.")
+            return
+        try:
+            msg = EmailMessage()
+            msg["Subject"] = subject
+            msg["From"] = sender_addr.strip()
+            msg["To"] = to_addr.strip()
+            full_body = f"{custom_note.strip()}\n\n{body}" if custom_note.strip() else body
+            msg.set_content(full_body)
+
+            with smtplib.SMTP(smtp_host.strip(), int(smtp_port), timeout=10) as server:
+                server.starttls()
+                server.login(sender_addr.strip(), sender_pw)
+                server.send_message(msg)
+            st.success(f"{to_addr.strip()} 주소로 이메일을 성공적으로 발송했습니다.")
+        except Exception as exc:
+            st.error(f"이메일 전송에 실패했습니다: {exc}")
+
+
+# =============================================================================
+# 7. UI 렌더링 (헤더, 카테고리 메뉴, 목록, 상세 보기, 글쓰기 에디터)
+# =============================================================================
+
+
+def render_header() -> None:
+    """상단 헤더: 좌측 Title / 중앙~우측 검색창 / 우측 끝 인증 버튼."""
+    col_title, col_search, col_auth = st.columns([2.6, 3.6, 3.4], vertical_alignment="center")
+
+    with col_title:
+        if st.button(f"📘 {APP_TITLE}", key="brand_home_btn", use_container_width=True):
+            navigate_to_list(clear_search=True)
+            st.rerun()
+
+    with col_search:
+        search_val = st.text_input(
+            "제목/내용 검색",
+            value=st.session_state["search_query"],
+            placeholder="🔍 제목/내용 검색...",
+            label_visibility="collapsed",
+            key="header_search_input",
+        )
+        if search_val != st.session_state["search_query"]:
+            st.session_state["search_query"] = search_val
+            if st.session_state["view"] != "list":
+                navigate_to_list(clear_search=False)
+            st.rerun()
+
+    with col_auth:
+        user = st.session_state.get("current_user")
+        if user:
+            c1, c2, c3 = st.columns([1.2, 1.3, 1.0])
+            with c1:
+                st.markdown(
+                    f"<div style='padding:7px 10px;background:#10294d;border:1px solid #2b5490;"
+                    f"border-radius:8px;text-align:center;font-weight:700;font-size:0.88rem;'>"
+                    f"👤 {html_lib.escape(user)}</div>",
+                    unsafe_allow_html=True,
+                )
+            with c2:
+                if st.button("🔑 비번변경", key="btn_change_pw", use_container_width=True):
+                    open_change_password_dialog()
+            with c3:
+                if st.button("로그아웃", key="btn_logout", use_container_width=True):
+                    st.session_state["current_user"] = None
+                    if st.session_state["view"] == "editor":
+                        navigate_to_list()
+                    st.rerun()
+        else:
+            c1, c2 = st.columns(2)
+            with c1:
+                if st.button("🔐 로그인", key="btn_open_login", use_container_width=True):
+                    open_login_dialog()
+            with c2:
+                if st.button("📝 회원가입", key="btn_open_register", use_container_width=True):
+                    open_register_dialog()
+
+
+def render_category_bar() -> None:
+    """Title 바로 하단에 10개 카테고리 메뉴 바를 렌더링합니다."""
+    cols = st.columns(len(CATEGORIES))
+    active_cat = st.session_state["selected_category"]
+    for idx, cat in enumerate(CATEGORIES):
+        with cols[idx]:
+            btn_type = "primary" if (cat == active_cat and not st.session_state["search_query"]) else "secondary"
+            if st.button(cat, key=f"cat_btn_{cat}", type=btn_type, use_container_width=True):
+                st.session_state["selected_category"] = cat
+                navigate_to_list(clear_search=True)
+                st.rerun()
+    st.markdown("<hr class='category-divider'/>", unsafe_allow_html=True)
+
+
+def render_list_view() -> None:
+    """카테고리별/검색 결과 게시물 목록 화면 (`제목 | 작성자 ID | 작성날짜 | 조회수`)."""
+    all_posts = STORAGE.load_all_posts()
+    query = st.session_state["search_query"].strip().lower()
+    active_cat = st.session_state["selected_category"]
+
+    # 연도 목록 동적 추출
+    years_available = sorted({str(extract_post_year(p)) for p in all_posts}, reverse=True)
+    year_options = ["전체"] + years_available
+
+    top_l, top_mid, top_r = st.columns([4.5, 2.0, 1.8], vertical_alignment="center")
+    with top_l:
+        if query:
+            st.markdown(f"### 🔎 검색 결과: `{st.session_state['search_query'].strip()}`")
+        else:
+            st.markdown(f"### 📂 {active_cat} 게시판")
+    with top_mid:
+        selected_year = st.selectbox(
+            "연도 필터",
+            options=year_options,
+            index=year_options.index(st.session_state["year_filter"])
+            if st.session_state["year_filter"] in year_options
+            else 0,
+            label_visibility="collapsed",
+            key="year_filter_select",
+        )
+        st.session_state["year_filter"] = selected_year
+    with top_r:
+        if st.button("✏️ 글쓰기", type="primary", key="btn_write_post", use_container_width=True):
+            if st.session_state.get("current_user"):
+                navigate_to_editor(mode="create")
+                st.rerun()
+            else:
+                st.toast("글쓰기는 로그인 후 이용할 수 있습니다.", icon="🔐")
+                open_login_dialog()
+
+    # 필터링 적용
+    filtered: list[dict[str, Any]] = []
+    for post in all_posts:
+        if selected_year != "전체" and str(extract_post_year(post)) != selected_year:
+            continue
+        if query:
+            haystack_title = str(post.get("title", "")).lower()
+            haystack_body = strip_html(str(post.get("content_html", ""))).lower()
+            if query in haystack_title or query in haystack_body:
+                filtered.append(post)
+        else:
+            if post.get("category") == active_cat:
+                filtered.append(post)
+
+    st.caption(f"총 **{len(filtered)}**개의 게시물 | 저장된 연도 파일: {', '.join(p.name for p in STORAGE.list_year_files()) or '없음'}")
+
+    # 리스트 테이블 헤더: 제목 | 작성자 ID | 작성날짜 | 조회수
+    st.markdown(
+        """
+        <div class="list-header-bar">
+            <div>제목</div>
+            <div>작성자 ID</div>
+            <div>작성날짜</div>
+            <div style="text-align:right;">조회수</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    if not filtered:
+        st.info("표시할 게시물이 없습니다. 우측 상단 '✏️ 글쓰기' 버튼을 눌러 첫 글을 작성해 보세요!")
+        return
+
+    for post in filtered:
+        c_title, c_author, c_date, c_views = st.columns([5.0, 1.6, 2.0, 1.0], vertical_alignment="center")
+        comment_cnt = len(post.get("comments", []))
+        attach_cnt = len(post.get("attachments", []))
+        badges = ""
+        if comment_cnt:
+            badges += f" 💬{comment_cnt}"
+        if attach_cnt:
+            badges += f" 📎{attach_cnt}"
+        cat_prefix = f"[{post.get('category', '')}] " if query else ""
+
+        with c_title:
+            label = f"{cat_prefix}{post.get('title', '제목 없음')}{badges}"
+            if st.button(label, key=f"open_post_{post['id']}", use_container_width=True):
+                navigate_to_detail(post)
+                st.rerun()
+        with c_author:
+            st.markdown(f"<div style='padding:6px 4px;color:#dbeafe;'>{html_lib.escape(str(post.get('author', '')))}</div>", unsafe_allow_html=True)
+        with c_date:
+            created_str = str(post.get("created_at", ""))[:16]
+            st.markdown(f"<div style='padding:6px 4px;color:#bfdbfe;font-size:0.9rem;'>{html_lib.escape(created_str)}</div>", unsafe_allow_html=True)
+        with c_views:
+            st.markdown(
+                f"<div style='padding:6px 8px;text-align:right;color:#93c5fd;font-weight:700;'>"
+                f"{int(post.get('views', 0))}</div>",
+                unsafe_allow_html=True,
+            )
+
+
+def render_detail_view() -> None:
+    """게시물 상세 보기, 첨부파일 다운로드, 5개 하단 액션 버튼 및 댓글 섹션."""
+    post_id = st.session_state.get("selected_post_id")
+    post = STORAGE.get_post_by_id(post_id) if post_id else None
+    if not post:
+        st.warning("요청한 게시물을 찾을 수 없습니다. 삭제되었거나 주소가 잘못되었습니다.")
+        if st.button("목록으로 돌아가기"):
+            navigate_to_list()
+            st.rerun()
+        return
+
+    post_year = extract_post_year(post)
+    current_user = st.session_state.get("current_user")
+    is_owner = can_edit_post(current_user, post)
+
+    # 본문 카드 렌더링
+    safe_body = sanitize_html(str(post.get("content_html", "")))
+    updated_info = (
+        f" | 수정: {html_lib.escape(str(post.get('updated_at', ''))[:16])}"
+        if post.get("updated_at") and post.get("updated_at") != post.get("created_at")
+        else ""
+    )
+
+    st.markdown(
+        f"""
+        <div class="post-card">
+            <div class="post-badge">{html_lib.escape(str(post.get('category', '')))}</div>
+            <div class="post-title">{html_lib.escape(str(post.get('title', '')))}</div>
+            <div class="post-meta">
+                작성자: <strong>{html_lib.escape(str(post.get('author', '')))}</strong>
+                &nbsp;|&nbsp; 작성일: {html_lib.escape(str(post.get('created_at', ''))[:16])}{updated_info}
+                &nbsp;|&nbsp; 조회수: <strong>{int(post.get('views', 0))}</strong>
+                &nbsp;|&nbsp; 저장 파일: <code>{POST_FILE_PREFIX}{post_year}.json</code>
+            </div>
+            <div class="post-body">{safe_body}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    # 첨부파일 목록 및 다운로드
+    attachments = post.get("attachments", [])
+    if attachments:
+        with st.expander(f"📎 첨부파일 ({len(attachments)}개)", expanded=True):
+            for idx, att in enumerate(attachments):
+                a_col1, a_col2 = st.columns([4, 1.5], vertical_alignment="center")
+                fname = str(att.get("name", f"attachment_{idx}"))
+                fsize = format_file_size(int(att.get("size", 0)))
+                with a_col1:
+                    st.markdown(f"📄 **{fname}** ({fsize})")
+                with a_col2:
+                    raw_bytes = base64.b64decode(att.get("data_b64", "")) if att.get("data_b64") else b""
+                    st.download_button(
+                        label="다운로드",
+                        data=raw_bytes,
+                        file_name=fname,
+                        mime=str(att.get("mime", "application/octet-stream")),
+                        key=f"dl_{post['id']}_{idx}",
+                        use_container_width=True,
+                    )
+
+    # 상세 보기 하단 5개 버튼: "목록으로", "수정", "삭제", "주소복사", "이메일 전송"
+    b1, b2, b3, b4, b5 = st.columns(5)
+    with b1:
+        if st.button("📋 목록으로", key="detail_btn_list", use_container_width=True):
+            navigate_to_list()
+            st.rerun()
+    with b2:
+        if st.button("✏️ 수정", key="detail_btn_edit", disabled=not is_owner, use_container_width=True):
+            navigate_to_editor(mode="edit", post=post)
+            st.rerun()
+    with b3:
+        if st.button("🗑️ 삭제", key="detail_btn_delete", disabled=not is_owner, use_container_width=True):
+            st.session_state["confirm_delete_post_id"] = post["id"]
+    with b4:
+        if st.button("🔗 주소복사", key="detail_btn_copy", use_container_width=True):
+            st.session_state["show_copy_box_for"] = post["id"]
+    with b5:
+        if st.button("✉️ 이메일 전송", key="detail_btn_email", use_container_width=True):
+            open_email_dialog(post)
+
+    # Read Only 안내
+    if not is_owner:
+        st.caption("🔒 Read Only 모드: 작성자 본인 계정으로 로그인해야 글을 수정하거나 삭제할 수 있습니다.")
+
+    # 삭제 2단계 확인창
+    if is_owner and st.session_state.get("confirm_delete_post_id") == post["id"]:
+        st.warning("정말로 이 게시물을 삭제하시겠습니까? JSON 파일에서 즉시 영구 삭제됩니다.")
+        dc1, dc2, _ = st.columns([1.2, 1.2, 4])
+        with dc1:
+            if st.button("확인 (삭제)", type="primary", key="confirm_del_yes", use_container_width=True):
+                STORAGE.delete_post(post["id"], post_year)
+                st.success("게시물이 삭제되었습니다.")
+                navigate_to_list()
+                st.rerun()
+        with dc2:
+            if st.button("취소", key="confirm_del_no", use_container_width=True):
+                st.session_state["confirm_delete_post_id"] = None
+                st.rerun()
+
+    # 주소복사 실행 (브라우저 클립보드 복사 시도 + 복사 가능한 링크 표시)
+    if st.session_state.get("show_copy_box_for") == post["id"]:
+        safe_pid = json.dumps(post["id"])
+        components.html(
+            f"""
+            <script>
+            (function() {{
+                try {{
+                    var base = window.parent.location.origin + window.parent.location.pathname;
+                    var fullUrl = base + "?post_id=" + encodeURIComponent({safe_pid});
+                    if (window.parent.navigator && window.parent.navigator.clipboard) {{
+                        window.parent.navigator.clipboard.writeText(fullUrl);
+                    }}
+                }} catch (e) {{}}
+            }})();
+            </script>
+            """,
+            height=0,
+        )
+        st.info(f"게시물 공유 주소가 복사되었습니다! (브라우저 환경에 따라 클립보드 접근이 제한될 경우 아래 주소를 복사하세요): `?post_id={post['id']}`")
+
+    # 댓글 영역 (로그인 여부와 무관하게 누구나 작성 가능)
+    st.divider()
+    comments = post.get("comments", [])
+    st.markdown(f"#### 💬 댓글 ({len(comments)})")
+
+    if not comments:
+        st.caption("아직 등록된 댓글이 없습니다. 첫 번째 댓글을 남겨보세요!")
+    else:
+        for cmt in comments:
+            c_left, c_right = st.columns([8.5, 1.5], vertical_alignment="center")
+            with c_left:
+                st.markdown(
+                    f"""
+                    <div class="comment-card">
+                        <div class="comment-header">
+                            <strong>{html_lib.escape(str(cmt.get('author', '익명')))}</strong>
+                            &nbsp;·&nbsp; {html_lib.escape(str(cmt.get('created_at', ''))[:16])}
+                        </div>
+                        <div>{html_lib.escape(str(cmt.get('content', '')))}</div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+            with c_right:
+                can_del_cmt = bool(current_user and (current_user == cmt.get("author") or is_owner))
+                if can_del_cmt:
+                    if st.button("삭제", key=f"del_cmt_{cmt['id']}", use_container_width=True):
+                        STORAGE.delete_comment(post["id"], post_year, cmt["id"])
+                        st.rerun()
+
+    with st.form("comment_submit_form", clear_on_submit=True):
+        default_nick = current_user if current_user else ""
+        cmt_author = st.text_input(
+            "작성자 닉네임",
+            value=default_nick,
+            placeholder="닉네임 입력 (미입력 시 '익명')",
+            disabled=bool(current_user),
+        )
+        cmt_content = st.text_area("댓글 내용", placeholder="자유롭게 의견을 남겨주세요.", height=90)
+        cmt_submit = st.form_submit_button("💬 댓글 등록", type="primary")
+
+    if cmt_submit:
+        if not cmt_content.strip():
+            st.error("댓글 내용을 입력해 주세요.")
+        else:
+            final_author = current_user if current_user else (cmt_author.strip() or "익명")
+            new_cmt = {
+                "id": f"cmt_{uuid.uuid4().hex[:10]}",
+                "author": final_author,
+                "content": cmt_content.strip(),
+                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            STORAGE.add_comment(post["id"], post_year, new_cmt)
+            st.success("댓글이 등록되었습니다.")
+            st.rerun()
+
+
+def render_editor_view() -> None:
+    """WYSIWYG 에디터(JakeBlog.html) 및 첨부파일 업로드를 통한 글 작성/수정 화면."""
+    current_user = st.session_state.get("current_user")
+    if not current_user:
+        st.warning("글쓰기/수정은 로그인 후 이용할 수 있습니다.")
+        if st.button("목록으로 돌아가기"):
+            navigate_to_list()
+            st.rerun()
+        return
+
+    mode = st.session_state.get("editor_mode", "create")
+    editing_post: dict[str, Any] | None = None
+
+    if mode == "edit":
+        editing_post = STORAGE.get_post_by_id(st.session_state.get("editor_post_id", ""))
+        if not editing_post or not can_edit_post(current_user, editing_post):
+            st.error("수정 권한이 없거나 게시물을 찾을 수 없습니다.")
+            if st.button("목록으로 돌아가기"):
+                navigate_to_list()
+                st.rerun()
+            return
+
+    st.markdown("### ✏️ 새 글 작성" if mode == "create" else "### 🛠️ 게시물 수정")
+
+    default_cat = editing_post["category"] if editing_post else st.session_state["selected_category"]
+    default_title = editing_post["title"] if editing_post else ""
+    default_html = editing_post.get("content_html", "") if editing_post else "<p></p>"
+
+    col_cat, col_title = st.columns([2, 6])
+    with col_cat:
+        cat_index = CATEGORIES.index(default_cat) if default_cat in CATEGORIES else 0
+        chosen_category = st.selectbox("카테고리", options=CATEGORIES, index=cat_index, key="editor_cat_select")
+    with col_title:
+        title_input = st.text_input(
+            "제목",
+            value=default_title,
+            placeholder="게시물 제목을 입력하세요",
+            key=f"editor_title_{st.session_state['editor_session_token']}",
+        )
+
+    st.markdown("**본문 에디터 (폰트 / 크기 / 색상 / 표 / 그림 삽입 / HTML 소스 편집)**")
+    edited_html = render_rich_editor(
+        initial_html=default_html,
+        editor_id=st.session_state["editor_session_token"],
+    )
+
+    # 수정 모드일 때 기존 첨부파일 유지/삭제 선택
+    kept_attachments: list[dict[str, Any]] = []
+    if editing_post and editing_post.get("attachments"):
+        st.markdown("**기존 첨부파일 관리**")
+        for idx, att in enumerate(editing_post["attachments"]):
+            keep = st.checkbox(
+                f"유지: {att.get('name')} ({format_file_size(int(att.get('size', 0)))})",
+                value=True,
+                key=f"keep_att_{editing_post['id']}_{idx}",
+            )
+            if keep:
+                kept_attachments.append(att)
+
+    uploaded_files = st.file_uploader(
+        "📎 첨부파일 업로드 (다중 선택 가능)",
+        accept_multiple_files=True,
+        key=f"editor_uploader_{st.session_state['editor_session_token']}",
+    )
+
+    btn_save, btn_cancel, _ = st.columns([1.4, 1.2, 5.4])
+    with btn_save:
+        save_clicked = st.button("💾 저장하기", type="primary", use_container_width=True)
+    with btn_cancel:
+        cancel_clicked = st.button("취소", use_container_width=True)
+
+    if cancel_clicked:
+        if editing_post:
+            navigate_to_detail(editing_post)
+        else:
+            navigate_to_list()
+        st.rerun()
+
+    if save_clicked:
+        clean_title = title_input.strip()
+        if not clean_title:
+            st.error("제목을 입력해 주세요.")
+            return
+        if not strip_html(edited_html) and "<img" not in edited_html.lower() and "<table" not in edited_html.lower():
+            st.error("본문 내용을 입력해 주세요.")
+            return
+
+        new_attachments = list(kept_attachments)
+        if uploaded_files:
+            for uf in uploaded_files:
+                raw = uf.getvalue()
+                new_attachments.append(
+                    {
+                        "name": uf.name,
+                        "mime": uf.type or "application/octet-stream",
+                        "size": len(raw),
+                        "data_b64": base64.b64encode(raw).decode("ascii"),
+                    }
+                )
+
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        safe_content = sanitize_html(edited_html)
+
+        if mode == "edit" and editing_post:
+            updated_post = dict(editing_post)
+            updated_post["category"] = chosen_category
+            updated_post["title"] = clean_title
+            updated_post["content_html"] = safe_content
+            updated_post["updated_at"] = now_str
+            updated_post["attachments"] = new_attachments
+            STORAGE.save_post(updated_post)
+            st.success("게시물이 수정되어 JSON 파일에 반영되었습니다.")
+            navigate_to_detail(updated_post)
+            st.rerun()
+        else:
+            new_post = {
+                "id": f"post_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}",
+                "category": chosen_category,
+                "title": clean_title,
+                "content_html": safe_content,
+                "author": current_user,
+                "created_at": now_str,
+                "updated_at": now_str,
+                "year": datetime.now().year,
+                "views": 0,
+                "attachments": new_attachments,
+                "comments": [],
+            }
+            STORAGE.save_post(new_post)
+            st.success(f"새 글이 `data/{POST_FILE_PREFIX}{new_post['year']}.json`에 저장되었습니다!")
+            navigate_to_detail(new_post)
+            st.rerun()
+
+
+# =============================================================================
+# 8. 메인 실행 진입점
+# =============================================================================
+
+
+def main() -> None:
+    st.set_page_config(
+        page_title=APP_TITLE,
+        page_icon="📘",
+        layout="wide",
+        initial_sidebar_state="collapsed",
+    )
+
+    inject_custom_css()
+    ensure_initial_data()
+    init_session_state()
+
+    render_header()
+    render_category_bar()
+
+    current_view = st.session_state.get("view", "list")
+    if current_view == "detail":
+        render_detail_view()
+    elif current_view == "editor":
+        render_editor_view()
+    else:
+        render_list_view()
+
+
+if __name__ == "__main__":
+    main()
