@@ -1,0 +1,15 @@
+[
+  {
+    "id": "post_2026_001",
+    "category": "과학",
+    "title": "Jake's Blog에 오신 것을 환영합니다 (연도별 JSON & WYSIWYG 안내)",
+    "content_html": "<h2>Jake's Blog 주요 기능 소개</h2><p>이 블로그는 <span style='color:#60a5fa;'><b>Dark Blue 테마</b></span>와 <b>연도별 분할 JSON 저장소</b>를 기반으로 동작합니다.</p><table><thead><tr><th>기능</th><th>설명</th></tr></thead><tbody><tr><td>WYSIWYG 에디터</td><td>폰트, 크기, 색상, 표, 이미지 삽입 및 HTML 소스 편집 지원</td></tr><tr><td>연도별 저장</td><td><code>JakeBlog_2025.json</code>, <code>JakeBlog_2026.json</code> 자동 분할</td></tr><tr><td>권한 제어</td><td>작성자 본인만 수정/삭제 가능, 비로그인 방문자도 읽기 및 댓글 작성 가능</td></tr></tbody></table>",
+    "author": "admin",
+    "created_at": "2026-03-10 14:30:00",
+    "updated_at": "2026-03-10 14:30:00",
+    "year": 2026,
+    "views": 15,
+    "attachments": [],
+    "comments": []
+  }
+]
