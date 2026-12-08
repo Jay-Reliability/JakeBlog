@@ -1044,18 +1044,49 @@ def can_edit_post(current_user: str | None, post: dict[str, Any]) -> bool:
 def sanitize_html(raw_html: str) -> str:
     """
     WYSIWYG 서식(폰트, 크기, 색상, 표, 이미지, 링크)은 유지하되
-    XSS 위험이 있는 스크립트 태그 및 인라인 이벤트 핸들러를 제거합니다.
+    XSS 위험 태그/속성 및 MS 워드(<o:p></o:p>, MsoNormal, mso-* 스타일, XML 네임스페이스 태그)를 제거합니다.
     """
     if not raw_html:
         return ""
+    cleaned = raw_html
+    # MS Office 조건부 주석 및 일반 HTML 주석 제거
+    cleaned = re.sub(r"<!--\[if[\s\S]*?endif\]-->", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"<!--[\s\S]*?-->", "", cleaned)
+    # 위험 태그 및 MS Word 메타/XML 블록 제거
     cleaned = re.sub(
-        r"<\s*(script|iframe|object|embed|form)[^>]*>.*?<\s*/\s*\1\s*>",
+        r"<\s*(script|iframe|object|embed|form|xml|style|head|title)[^>]*>.*?<\s*/\s*\1\s*>",
         "",
-        raw_html,
+        cleaned,
         flags=re.IGNORECASE | re.DOTALL,
     )
     cleaned = re.sub(
-        r"<\s*(script|iframe|object|embed|form)[^>]*/?\s*>",
+        r"<\s*(script|iframe|object|embed|form|xml|style|head|title|meta|link)[^>]*/?\s*>",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    # MS Office XML 네임스페이스 태그(<o:p></o:p>, <w:...>, <m:...>, <v:...>, <st1:...>) 제거
+    cleaned = re.sub(
+        r"<\s*/?\s*[a-zA-Z][a-zA-Z0-9_-]*:[a-zA-Z0-9_-]+[^>]*>",
+        "",
+        cleaned,
+    )
+    # 과거 저장 과정에서 이스케이프된 Office 태그(&lt;o:p&gt;&lt;/o:p&gt;)도 함께 제거
+    cleaned = re.sub(
+        r"&lt;\s*/?\s*(?:o|w|m|v|st1):[a-zA-Z0-9_-]+[^&]*?&gt;",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    # Mso 클래스 및 mso-* 인라인 스타일 정리
+    cleaned = re.sub(
+        r"""\s+class\s*=\s*(?:"Mso[^"]*"|'Mso[^']*')""",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r"mso-[a-z0-9-]+\s*:[^;\"']*;?",
         "",
         cleaned,
         flags=re.IGNORECASE,
@@ -1558,6 +1589,58 @@ def inject_custom_css() -> None:
             white-space: nowrap !important;
         }
 
+        /* =====================================================================
+           7. 게시판 목록 제목 버튼 (연한 파랑 배경 + 연한 노랑 텍스트, 좌측 정렬)
+           ===================================================================== */
+        [class*="st-key-open_post_"] div.stButton > button,
+        div.stButton[class*="st-key-open_post_"] > button {
+            background-color: #2359a8 !important;
+            border: 1px solid #60a5fa !important;
+            border-radius: 8px !important;
+            justify-content: flex-start !important;
+            text-align: left !important;
+            padding: 0.45rem 0.9rem !important;
+        }
+
+        [class*="st-key-open_post_"] div.stButton > button > div,
+        [class*="st-key-open_post_"] div.stButton > button > div > span,
+        [class*="st-key-open_post_"] div.stButton > button [data-testid="stMarkdownContainer"],
+        div.stButton[class*="st-key-open_post_"] > button > div,
+        div.stButton[class*="st-key-open_post_"] > button > div > span,
+        div.stButton[class*="st-key-open_post_"] > button [data-testid="stMarkdownContainer"] {
+            width: 100% !important;
+            justify-content: flex-start !important;
+            text-align: left !important;
+        }
+
+        [class*="st-key-open_post_"] div.stButton > button,
+        [class*="st-key-open_post_"] div.stButton > button *,
+        [class*="st-key-open_post_"] div.stButton > button p,
+        div.stButton[class*="st-key-open_post_"] > button,
+        div.stButton[class*="st-key-open_post_"] > button *,
+        div.stButton[class*="st-key-open_post_"] > button p {
+            color: #fef08a !important;
+            fill: #fef08a !important;
+            white-space: normal !important;
+            text-align: left !important;
+            font-weight: 600 !important;
+        }
+
+        [class*="st-key-open_post_"] div.stButton > button:hover,
+        div.stButton[class*="st-key-open_post_"] > button:hover {
+            background-color: #2f6fd0 !important;
+            border-color: #93c5fd !important;
+        }
+
+        [class*="st-key-open_post_"] div.stButton > button:hover,
+        [class*="st-key-open_post_"] div.stButton > button:hover *,
+        [class*="st-key-open_post_"] div.stButton > button:hover p,
+        div.stButton[class*="st-key-open_post_"] > button:hover,
+        div.stButton[class*="st-key-open_post_"] > button:hover *,
+        div.stButton[class*="st-key-open_post_"] > button:hover p {
+            color: #fef9c3 !important;
+        }
+
         /* 커스텀 블로그 UI 카드 및 헤더 */
         .blog-brand {
             font-size: 1.95rem;
@@ -2016,18 +2099,18 @@ def render_list_view() -> None:
                     st.rerun()
             with c_author:
                 st.markdown(
-                    f"<div style='padding:6px 4px;color:#dbeafe;'>{html_lib.escape(str(post.get('author', '')))}</div>",
+                    f"<div style='padding:6px 4px;color:#fef08a;font-weight:600;'>{html_lib.escape(str(post.get('author', '')))}</div>",
                     unsafe_allow_html=True,
                 )
             with c_date:
                 created_str = str(post.get("created_at", ""))[:16]
                 st.markdown(
-                    f"<div style='padding:6px 4px;color:#bfdbfe;font-size:0.9rem;'>{html_lib.escape(created_str)}</div>",
+                    f"<div style='padding:6px 4px;color:#fde68a;font-size:0.9rem;'>{html_lib.escape(created_str)}</div>",
                     unsafe_allow_html=True,
                 )
             with c_views:
                 st.markdown(
-                    f"<div style='padding:6px 8px;text-align:right;color:#93c5fd;font-weight:700;'>"
+                    f"<div style='padding:6px 8px;text-align:right;color:#fef08a;font-weight:700;'>"
                     f"{int(post.get('views', 0))}</div>",
                     unsafe_allow_html=True,
                 )

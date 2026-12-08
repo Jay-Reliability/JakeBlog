@@ -468,11 +468,104 @@
       sendToStreamlit("streamlit:setFrameHeight", { height: height });
     }
 
+    function cleanOfficeMarkup(rawHtml) {
+      if (!rawHtml) return "";
+      let html = rawHtml;
+      html = html.replace(/<!--\[if[\s\S]*?endif\]-->/gi, "");
+      html = html.replace(/<!--[\s\S]*?-->/g, "");
+      html = html.replace(/<\s*(xml|style|head|title|script)[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, "");
+      html = html.replace(/<\s*(xml|style|head|title|script|meta|link)[^>]*\/?\s*>/gi, "");
+      html = html.replace(/<\s*\/?\s*[a-zA-Z][a-zA-Z0-9_-]*:[a-zA-Z0-9_-]+[^>]*>/g, "");
+      html = html.replace(/&lt;\s*\/?\s*(?:o|w|m|v|st1):[a-zA-Z0-9_-]+[^&]*?&gt;/gi, "");
+      return html;
+    }
+
+    function cleanPastedHtml(rawHtml) {
+      const stripped = cleanOfficeMarkup(rawHtml);
+      const container = document.createElement("div");
+      container.innerHTML = stripped;
+
+      const walker = document.createTreeWalker(container, NodeFilter.SHOW_ELEMENT, null);
+      const nodes = [];
+      let curr = walker.nextNode();
+      while (curr) {
+        nodes.push(curr);
+        curr = walker.nextNode();
+      }
+
+      nodes.forEach(function (el) {
+        Array.from(el.attributes).forEach(function (attr) {
+          const name = attr.name.toLowerCase();
+          if (name.startsWith("on") || name === "lang" || name.startsWith("xmlns")) {
+            el.removeAttribute(attr.name);
+          } else if (name === "class" && /\bMso/i.test(attr.value)) {
+            el.removeAttribute("class");
+          }
+        });
+
+        const styleAttr = el.getAttribute("style");
+        if (styleAttr) {
+          const keptRules = styleAttr
+            .split(";")
+            .map(function (rule) { return rule.trim(); })
+            .filter(function (rule) {
+              if (!rule) return false;
+              const colonIdx = rule.indexOf(":");
+              if (colonIdx === -1) return false;
+              const prop = rule.slice(0, colonIdx).trim().toLowerCase();
+              const val = rule.slice(colonIdx + 1).trim().toLowerCase();
+              if (prop.startsWith("mso-")) return false;
+              if (prop === "color" && /^(black|#000|#000000|rgb\(\s*0\s*,\s*0\s*,\s*0\s*\)|windowtext)$/i.test(val)) {
+                return false;
+              }
+              if ((prop === "background" || prop === "background-color") &&
+                  /^(white|#fff|#ffffff|rgb\(\s*255\s*,\s*255\s*,\s*255\s*\)|transparent|window)$/i.test(val)) {
+                return false;
+              }
+              return true;
+            });
+          if (keptRules.length > 0) {
+            el.setAttribute("style", keptRules.join("; "));
+          } else {
+            el.removeAttribute("style");
+          }
+        }
+      });
+
+      // 속성 없는 불필요한 빈 span 래퍼 해제
+      Array.from(container.querySelectorAll("span")).reverse().forEach(function (span) {
+        if (span.attributes.length === 0) {
+          const parent = span.parentNode;
+          while (span.firstChild) {
+            parent.insertBefore(span.firstChild, span);
+          }
+          parent.removeChild(span);
+        }
+      });
+
+      return container.innerHTML;
+    }
+
+    function escapePlainTextToHtml(text) {
+      const normalized = (text || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+      const escaped = normalized
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+      const lines = escaped.split("\n");
+      if (lines.length === 1) {
+        return lines[0];
+      }
+      return lines.map(function (line) {
+        return line.length > 0 ? "<p>" + line + "</p>" : "<p><br></p>";
+      }).join("");
+    }
+
     function getCurrentHtml() {
       if (isSourceMode) {
-        return sourceArea.value;
+        return cleanOfficeMarkup(sourceArea.value);
       }
-      return editor.innerHTML;
+      return cleanOfficeMarkup(editor.innerHTML);
     }
 
     function updateCharCount() {
@@ -739,6 +832,19 @@
     // 이벤트 바인딩 및 Streamlit Render 수신
     // -------------------------------------------------------------------------
     editor.addEventListener("input", scheduleSync);
+    editor.addEventListener("paste", function (event) {
+      const cb = event.clipboardData || window.clipboardData;
+      if (!cb) return;
+      event.preventDefault();
+      const htmlData = cb.getData("text/html");
+      const plainData = cb.getData("text/plain");
+      if (htmlData && htmlData.trim()) {
+        const cleanedHtml = cleanPastedHtml(htmlData);
+        insertHtmlAtCursor(cleanedHtml);
+      } else if (plainData) {
+        insertHtmlAtCursor(escapePlainTextToHtml(plainData));
+      }
+    });
     editor.addEventListener("keyup", saveSelection);
     editor.addEventListener("mouseup", saveSelection);
     editor.addEventListener("blur", function () {
