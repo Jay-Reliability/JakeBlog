@@ -1,5 +1,18 @@
 [
   {
+    "id": "post_2026_002",
+    "category": "낙서장",
+    "title": "자유롭게 생각과 메모를 남기는 공간",
+    "content_html": "<p>우측 상단 <b>회원가입</b>으로 새 계정을 만들거나, 관리자 계정(<code>admin</code>)으로 로그인해 직접 글을 작성해 보세요.</p><p>비로그인 상태에서도 모든 글을 읽고 아래 댓글란에 의견을 남길 수 있습니다.</p>",
+    "author": "admin",
+    "created_at": "2026-06-01 18:20:00",
+    "updated_at": "2026-06-01 18:20:00",
+    "year": 2026,
+    "views": 8,
+    "attachments": [],
+    "comments": []
+  },
+  {
     "id": "post_2026_001",
     "category": "과학",
     "title": "Jake's Blog에 오신 것을 환영합니다 (연도별 JSON & WYSIWYG 안내)",
