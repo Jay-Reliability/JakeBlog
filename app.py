@@ -1,11 +1,11 @@
 """
 Jake's Blog — Streamlit 기반 풀스택 개인 블로그 애플리케이션
 =============================================================
-- 테마: Dark Blue 배경 + White 고대비 텍스트
+- 테마: Dark Blue 배경 + White 고대비 텍스트 (상단 타이틀 노란색 강조)
 - 인증: 회원가입, 로그인, 관리자 초기 계정(admin / jake2026), 비밀번호 변경
-- 게시판: 10개 카테고리, 제목/내용 검색, 연도 필터, 조회수, 댓글(비로그인 포함)
+- 게시판: "전체" + 10개 카테고리, 제목/내용 검색, 연도 필터, 조회수, 댓글(비로그인 포함)
 - 에디터: JakeBlog.html 양방향 커스텀 WYSIWYG 컴포넌트 + 다중 첨부파일 업로드
-- 저장소: 연도별 JSON 분할 저장 (data/JakeBlog_YYYY.json) + 확장 가능한 스토리지 구조
+- 저장소: GitHub 자동 커밋 / Supabase / 연도별 JSON 분할 저장 (data/JakeBlog_YYYY.json)
 """
 
 from __future__ import annotations
@@ -18,16 +18,14 @@ import json
 import os
 import re
 import secrets
-import smtplib
 import tempfile
 import uuid
 from abc import ABC, abstractmethod
 from datetime import datetime
-from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
+import requests
 import streamlit as st
 import streamlit.components.v1 as components
 
@@ -36,18 +34,24 @@ import streamlit.components.v1 as components
 # 1. 전역 상수 및 경로 설정
 # =============================================================================
 APP_TITLE = "Jake's Blog"
+ALL_CATEGORY = "전체"
 CATEGORIES = [
     "과학",
     "철학",
-    "인문학",
+    "Good Life",
     "경제",
     "음악",
     "역사",
     "여행",
     "건강",
-    "시사이슈",
+    "스포츠",
     "낙서장",
 ]
+MENU_CATEGORIES = [ALL_CATEGORY] + CATEGORIES
+LEGACY_CATEGORY_MAP = {
+    "인문학": "Good Life",
+    "시사이슈": "스포츠",
+}
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
@@ -60,35 +64,60 @@ DEFAULT_ADMIN_PW = "jake2026"
 
 
 # =============================================================================
-# 2. 데이터 영속성 및 연도별 JSON 분할 저장소 레이어 (확장 가능 아키텍처)
+# 2. 데이터 영속성 및 연도별 JSON 분할 저장소 레이어 (GitHub / Supabase / Local)
 # =============================================================================
-# [중요 — Streamlit Community Cloud 데이터 영속성 가이드]
-# Streamlit Community Cloud는 컨테이너 기반의 임시 파일 시스템(Ephemeral FS)을
-# 사용하므로, 앱이 재부팅(Sleep 후 재시작)되거나 GitHub에서 재배포되면 로컬 디스크의
-# `data/*.json` 변경 사항이 초기화될 수 있습니다.
+# [Streamlit Community Cloud 게시물 초기화 원인 및 해결 구조]
+# Streamlit Community Cloud는 컨테이너 기반 임시 파일 시스템(Ephemeral FS)이므로
+# 앱이 절전(Sleep) 후 재부팅되거나 GitHub에서 재배포되면 로컬 디스크의 `data/*.json`
+# 변경분이 모두 사라지고 초기 Git 저장소 상태로 되돌아갑니다.
 #
-# 이를 영구적으로 보존하기 위한 확장 방안은 두 가지입니다:
-#   1) GitHub Repository 자동 커밋 연동:
-#      아래 `BaseBlogStorage`를 상속한 `GitHubJSONStorage` 클래스를 구현하여,
-#      `save_post` / `delete_post` 호출 시 PyGithub 또는 GitHub REST API
-#      (`st.secrets["GITHUB_TOKEN"]`)로 `data/JakeBlog_YYYY.json` 파일을
-#      원격 저장소에 직접 커밋합니다.
-#   2) 외부 데이터베이스(Supabase / PostgreSQL) 연동:
-#      `SupabaseStorage(BaseBlogStorage)`를 구현하고 `supabase` 라이브러리와
-#      `st.secrets["SUPABASE_URL"]`, `st.secrets["SUPABASE_KEY"]`를 연결하면
-#      파일 시스템 제약 없이 실시간 영구 저장 및 동시성 제어가 가능합니다.
-#
-# 본 애플리케이션은 로컬/파일 기반 연도별 JSON 분할 방식을 기본 구현으로 제공하되,
-# 추후 위 백엔드로 손쉽게 교체할 수 있도록 추상 인터페이스(`BaseBlogStorage`)로 분리했습니다.
+# 이를 근본적으로 해결하기 위해 `create_storage()`는 Secrets 설정에 따라 자동으로
+# 영구 저장소 백엔드를 선택합니다:
+#   1) GitHubJSONStorage (`st.secrets["github"]` 설정 시 활성 — 권장):
+#      글쓰기/수정/삭제/회원가입/댓글/조회수 발생 즉시 GitHub API를 통해
+#      연도별 파일(`data/JakeBlog_YYYY.json`)을 전용 데이터 브랜치(`blog-data`)에
+#      자동 커밋하여 앱이 꺼지거나 재시작되어도 글이 절대 삭제되지 않습니다.
+#   2) SupabaseStorage (`st.secrets["supabase"]` 설정 시 활성):
+#      Supabase PostgreSQL 테이블(`jakes_blog_posts`, `jakes_blog_users`)에 영구 저장.
+#   3) YearlyJSONStorage (기본 로컬 fallback):
+#      로컬 PC 개발 환경에서는 `data/JakeBlog_YYYY.json`에 즉시 저장됩니다.
 # =============================================================================
+
+
+class StorageWriteError(RuntimeError):
+    """영구 저장소(GitHub/Supabase/파일) 기록 실패 시 발생하는 예외."""
 
 
 class BaseBlogStorage(ABC):
-    """블로그 데이터 저장소 추상 베이스 클래스 (JSON / GitHub / Supabase 확장용)."""
+    """블로그 데이터 저장소 추상 베이스 클래스 (JSON / GitHub / Supabase)."""
+
+    @property
+    @abstractmethod
+    def storage_mode_label(self) -> str:
+        """UI에 표시할 저장소 모드 이름."""
+
+    @property
+    @abstractmethod
+    def is_persistent(self) -> bool:
+        """클라우드 재시작 이후에도 데이터가 영구 보존되는지 여부."""
+
+    @abstractmethod
+    def list_storage_files(self) -> list[str]:
+        """저장된 연도별 파일 또는 백엔드 식별자 목록을 반환합니다."""
+
+    @abstractmethod
+    def has_any_post_data(self) -> bool:
+        """최소 1개 이상의 게시물 저장 파일/레코드가 존재하는지 확인합니다."""
 
     @abstractmethod
     def load_all_posts(self) -> list[dict[str, Any]]:
-        """모든 게시물을 최신순으로 불러옵니다."""
+        """모든 게시물을 최신 작성순으로 불러옵니다."""
+
+    def get_post_by_id(self, post_id: str) -> dict[str, Any] | None:
+        for post in self.load_all_posts():
+            if post.get("id") == post_id:
+                return post
+        return None
 
     @abstractmethod
     def save_post(self, post: dict[str, Any]) -> None:
@@ -99,12 +128,37 @@ class BaseBlogStorage(ABC):
         """특정 연도 저장소에서 게시물을 삭제합니다."""
 
     @abstractmethod
+    def increment_views(self, post_id: str, year: int) -> int | None:
+        """조회수를 1 증가시킵니다."""
+
+    @abstractmethod
+    def add_comment(self, post_id: str, year: int, comment: dict[str, Any]) -> bool:
+        """댓글을 추가합니다."""
+
+    @abstractmethod
+    def delete_comment(self, post_id: str, year: int, comment_id: str) -> bool:
+        """댓글을 삭제합니다."""
+
+    @abstractmethod
     def load_users(self) -> dict[str, dict[str, Any]]:
         """사용자 계정 사전을 불러옵니다."""
 
     @abstractmethod
     def save_users(self, users: dict[str, dict[str, Any]]) -> None:
         """사용자 계정 사전을 저장합니다."""
+
+    def import_posts(self, posts: list[dict[str, Any]]) -> int:
+        """백업 JSON에서 게시물 목록을 일괄 병합 저장합니다."""
+        count = 0
+        for item in posts:
+            if isinstance(item, dict) and item.get("id") and item.get("title"):
+                item.setdefault("year", extract_post_year(item))
+                item.setdefault("comments", [])
+                item.setdefault("attachments", [])
+                item.setdefault("views", 0)
+                self.save_post(item)
+                count += 1
+        return count
 
 
 def _atomic_write_json(path: Path, payload: Any) -> None:
@@ -146,13 +200,25 @@ def extract_post_year(post: dict[str, Any]) -> int:
     return datetime.now().year
 
 
+def _normalize_post_list(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    for item in records:
+        if isinstance(item, dict) and item.get("id"):
+            copy_item = dict(item)
+            raw_cat = copy_item.get("category")
+            copy_item["category"] = LEGACY_CATEGORY_MAP.get(raw_cat, raw_cat)
+            copy_item.setdefault("year", extract_post_year(copy_item))
+            copy_item.setdefault("comments", [])
+            copy_item.setdefault("attachments", [])
+            copy_item.setdefault("views", 0)
+            normalized.append(copy_item)
+    normalized.sort(key=lambda p: str(p.get("created_at", "")), reverse=True)
+    return normalized
+
+
 @st.cache_data(show_spinner=False)
 def _cached_load_yearly_posts(data_dir_str: str) -> list[dict[str, Any]]:
-    """
-    `data/JakeBlog_*.json` 파일을 모두 스캔해 병합 후 최신순으로 반환합니다.
-    - 게시물 수가 증가해도 연도별로 파일이 분할되므로 쓰기 I/O 부담이 분산됩니다.
-    - 쓰기/수정/삭제 발생 시 `invalidate_post_cache()`로 캐시를 즉시 무효화합니다.
-    """
+    """`data/JakeBlog_*.json` 파일을 스캔해 병합 후 최신순으로 반환합니다."""
     data_dir = Path(data_dir_str)
     if not data_dir.exists():
         return []
@@ -161,21 +227,33 @@ def _cached_load_yearly_posts(data_dir_str: str) -> list[dict[str, Any]]:
     for json_file in sorted(data_dir.glob(f"{POST_FILE_PREFIX}*.json")):
         records = _read_json_safe(json_file, default=[])
         if isinstance(records, list):
-            for item in records:
-                if isinstance(item, dict) and item.get("id"):
-                    item.setdefault("year", extract_post_year(item))
-                    item.setdefault("comments", [])
-                    item.setdefault("attachments", [])
-                    item.setdefault("views", 0)
-                    all_posts.append(item)
+            all_posts.extend(records)
+    return _normalize_post_list(all_posts)
 
-    all_posts.sort(key=lambda p: str(p.get("created_at", "")), reverse=True)
-    return all_posts
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _cached_load_github_posts(
+    _storage: "GitHubJSONStorage", repo: str, branch: str, base_path: str
+) -> list[dict[str, Any]]:
+    """GitHub 저장소의 `JakeBlog_*.json` 파일을 읽어 최신순으로 캐싱 반환합니다."""
+    _ = (repo, branch, base_path)  # 캐시 키 식별용
+    return _storage._fetch_all_posts_remote()
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _cached_load_supabase_posts(
+    _storage: "SupabaseStorage", url: str
+) -> list[dict[str, Any]]:
+    """Supabase 테이블에서 게시물을 조회해 최신순으로 캐싱 반환합니다."""
+    _ = url
+    return _storage._fetch_all_posts_remote()
 
 
 def invalidate_post_cache() -> None:
-    """게시물 캐시를 초기화하여 다음 조회 시 최신 JSON 데이터를 반영합니다."""
+    """모든 저장소 백엔드의 게시물 캐시를 즉시 초기화합니다."""
     _cached_load_yearly_posts.clear()
+    _cached_load_github_posts.clear()
+    _cached_load_supabase_posts.clear()
 
 
 class YearlyJSONStorage(BaseBlogStorage):
@@ -185,6 +263,14 @@ class YearlyJSONStorage(BaseBlogStorage):
         self.data_dir = data_dir
         self.users_file = users_file
 
+    @property
+    def storage_mode_label(self) -> str:
+        return "로컬 JSON 파일 (`data/JakeBlog_YYYY.json`)"
+
+    @property
+    def is_persistent(self) -> bool:
+        return False
+
     def get_year_file_path(self, year: int) -> Path:
         return self.data_dir / f"{POST_FILE_PREFIX}{year}.json"
 
@@ -193,21 +279,20 @@ class YearlyJSONStorage(BaseBlogStorage):
             return []
         return sorted(self.data_dir.glob(f"{POST_FILE_PREFIX}*.json"), reverse=True)
 
+    def list_storage_files(self) -> list[str]:
+        return [p.name for p in self.list_year_files()]
+
+    def has_any_post_data(self) -> bool:
+        return bool(self.list_year_files())
+
     def load_year_posts(self, year: int) -> list[dict[str, Any]]:
         path = self.get_year_file_path(year)
         data = _read_json_safe(path, default=[])
         return data if isinstance(data, list) else []
 
     def load_all_posts(self) -> list[dict[str, Any]]:
-        # 캐시 객체 오염 방지를 위해 복사본 반환
         cached = _cached_load_yearly_posts(str(self.data_dir))
         return [dict(item) for item in cached]
-
-    def get_post_by_id(self, post_id: str) -> dict[str, Any] | None:
-        for post in self.load_all_posts():
-            if post.get("id") == post_id:
-                return post
-        return None
 
     def save_post(self, post: dict[str, Any]) -> None:
         year = extract_post_year(post)
@@ -289,8 +374,477 @@ class YearlyJSONStorage(BaseBlogStorage):
         _atomic_write_json(self.users_file, users)
 
 
-# 전역 스토리지 인스턴스 (향후 GitHubJSONStorage 또는 SupabaseStorage로 교체 가능)
-STORAGE = YearlyJSONStorage()
+class GitHubJSONStorage(BaseBlogStorage):
+    """
+    GitHub REST API 기반 연도별 JSON 영구 저장소 구현체.
+    - 기본적으로 `blog-data` 전용 브랜치에 커밋하므로 `main` 브랜치 재배포를 유발하지 않습니다.
+    - 로컬 `YearlyJSONStorage`에도 미러링하여 빠른 로컬 폴백을 함께 유지합니다.
+    """
+
+    API_ROOT = "https://api.github.com"
+
+    def __init__(
+        self,
+        token: str,
+        repo: str,
+        branch: str = "blog-data",
+        base_path: str = "data",
+        session: requests.Session | None = None,
+        local_mirror: YearlyJSONStorage | None = None,
+    ) -> None:
+        self.token = token.strip()
+        self.repo = repo.strip().strip("/")
+        self.branch = (branch or "blog-data").strip()
+        self.base_path = (base_path or "data").strip("/")
+        self._branch_ready = False
+        self.local_mirror = local_mirror or YearlyJSONStorage()
+        self.session = session or requests.Session()
+        self.session.headers.update(
+            {
+                "Authorization": f"Bearer {self.token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            }
+        )
+
+    @property
+    def storage_mode_label(self) -> str:
+        return f"GitHub 영구 저장소 (`{self.repo}` @ `{self.branch}`)"
+
+    @property
+    def is_persistent(self) -> bool:
+        return True
+
+    def _repo_path(self, rel_path: str) -> str:
+        clean_rel = rel_path.lstrip("/")
+        return f"{self.base_path}/{clean_rel}" if self.base_path else clean_rel
+
+    def _ensure_branch_exists(self) -> None:
+        if self._branch_ready:
+            return
+        ref_url = f"{self.API_ROOT}/repos/{self.repo}/git/ref/heads/{self.branch}"
+        resp = self.session.get(ref_url, timeout=10)
+        if resp.status_code == 200:
+            self._branch_ready = True
+            return
+        if resp.status_code != 404:
+            raise StorageWriteError(
+                f"GitHub 브랜치 확인 실패 ({resp.status_code}): {resp.text[:200]}"
+            )
+
+        repo_resp = self.session.get(f"{self.API_ROOT}/repos/{self.repo}", timeout=10)
+        if repo_resp.status_code != 200:
+            raise StorageWriteError(
+                f"GitHub 저장소 조회 실패 ({repo_resp.status_code}): {repo_resp.text[:200]}"
+            )
+        default_branch = repo_resp.json().get("default_branch", "main")
+        base_ref_resp = self.session.get(
+            f"{self.API_ROOT}/repos/{self.repo}/git/ref/heads/{default_branch}",
+            timeout=10,
+        )
+        if base_ref_resp.status_code != 200:
+            raise StorageWriteError(
+                f"기본 브랜치({default_branch}) 커밋을 찾을 수 없습니다. 저장소에 최소 1개의 초기 커밋이 필요합니다."
+            )
+        base_sha = base_ref_resp.json()["object"]["sha"]
+        create_resp = self.session.post(
+            f"{self.API_ROOT}/repos/{self.repo}/git/refs",
+            json={"ref": f"refs/heads/{self.branch}", "sha": base_sha},
+            timeout=10,
+        )
+        if create_resp.status_code in (201, 422):
+            self._branch_ready = True
+            return
+        raise StorageWriteError(
+            f"GitHub 데이터 브랜치({self.branch}) 생성 실패 ({create_resp.status_code}): {create_resp.text[:200]}"
+        )
+
+    def _list_remote_files(self) -> list[dict[str, Any]]:
+        url = f"{self.API_ROOT}/repos/{self.repo}/contents/{self.base_path}"
+        resp = self.session.get(url, params={"ref": self.branch}, timeout=12)
+        if resp.status_code == 404:
+            return []
+        if resp.status_code >= 400:
+            raise StorageWriteError(
+                f"GitHub 디렉터리 조회 실패 ({resp.status_code}): {resp.text[:200]}"
+            )
+        payload = resp.json()
+        return payload if isinstance(payload, list) else []
+
+    def _get_remote_file(self, rel_path: str) -> tuple[str | None, str | None]:
+        full_path = self._repo_path(rel_path)
+        url = f"{self.API_ROOT}/repos/{self.repo}/contents/{full_path}"
+        resp = self.session.get(url, params={"ref": self.branch}, timeout=12)
+        if resp.status_code == 404:
+            return None, None
+        if resp.status_code >= 400:
+            raise StorageWriteError(
+                f"GitHub 파일 읽기 실패 ({resp.status_code}): {resp.text[:200]}"
+            )
+        data = resp.json()
+        sha = data.get("sha")
+        raw_content = data.get("content")
+        if raw_content and data.get("encoding") == "base64":
+            text = base64.b64decode(raw_content).decode("utf-8")
+            return text, sha
+        download_url = data.get("download_url")
+        if download_url:
+            dl_resp = self.session.get(download_url, timeout=15)
+            if dl_resp.status_code == 200:
+                return dl_resp.text, sha
+        return None, sha
+
+    def _get_remote_json(self, rel_path: str, default: Any) -> Any:
+        text, _ = self._get_remote_file(rel_path)
+        if not text:
+            return default
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            return default
+
+    def _put_remote_json(self, rel_path: str, payload: Any, message: str) -> None:
+        self._ensure_branch_exists()
+        full_path = self._repo_path(rel_path)
+        url = f"{self.API_ROOT}/repos/{self.repo}/contents/{full_path}"
+        encoded = base64.b64encode(
+            json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+        ).decode("ascii")
+
+        for attempt in range(2):
+            _, sha = self._get_remote_file(rel_path)
+            body: dict[str, Any] = {
+                "message": message,
+                "content": encoded,
+                "branch": self.branch,
+            }
+            if sha:
+                body["sha"] = sha
+            resp = self.session.put(url, json=body, timeout=15)
+            if resp.status_code in (200, 201):
+                return
+            if resp.status_code == 409 and attempt == 0:
+                continue
+            raise StorageWriteError(
+                f"GitHub 커밋 저장 실패 ({resp.status_code}): {resp.text[:200]}"
+            )
+
+    def _year_filename(self, year: int) -> str:
+        return f"{POST_FILE_PREFIX}{year}.json"
+
+    def list_storage_files(self) -> list[str]:
+        try:
+            items = self._list_remote_files()
+        except StorageWriteError:
+            return self.local_mirror.list_storage_files()
+        names = [
+            str(it.get("name", ""))
+            for it in items
+            if str(it.get("name", "")).startswith(POST_FILE_PREFIX)
+            and str(it.get("name", "")).endswith(".json")
+        ]
+        return sorted(names, reverse=True)
+
+    def has_any_post_data(self) -> bool:
+        items = self._list_remote_files()
+        return any(
+            str(it.get("name", "")).startswith(POST_FILE_PREFIX)
+            and str(it.get("name", "")).endswith(".json")
+            for it in items
+        )
+
+    def _fetch_all_posts_remote(self) -> list[dict[str, Any]]:
+        items = self._list_remote_files()
+        all_posts: list[dict[str, Any]] = []
+        for it in items:
+            name = str(it.get("name", ""))
+            if name.startswith(POST_FILE_PREFIX) and name.endswith(".json"):
+                records = self._get_remote_json(name, default=[])
+                if isinstance(records, list):
+                    all_posts.extend(records)
+        return _normalize_post_list(all_posts)
+
+    def load_all_posts(self) -> list[dict[str, Any]]:
+        cached = _cached_load_github_posts(self, self.repo, self.branch, self.base_path)
+        return [dict(item) for item in cached]
+
+    def _load_year_posts_remote(self, year: int) -> list[dict[str, Any]]:
+        data = self._get_remote_json(self._year_filename(year), default=[])
+        return data if isinstance(data, list) else []
+
+    def save_post(self, post: dict[str, Any]) -> None:
+        year = extract_post_year(post)
+        post["year"] = year
+        fname = self._year_filename(year)
+        posts = self._load_year_posts_remote(year)
+
+        updated = False
+        for idx, existing in enumerate(posts):
+            if existing.get("id") == post.get("id"):
+                posts[idx] = post
+                updated = True
+                break
+        if not updated:
+            posts.insert(0, post)
+
+        posts.sort(key=lambda p: str(p.get("created_at", "")), reverse=True)
+        action = "Update" if updated else "Create"
+        self._put_remote_json(
+            fname,
+            posts,
+            f"Jake's Blog: {action} post {post.get('id')} ({year})",
+        )
+        try:
+            self.local_mirror.save_post(post)
+        except OSError:
+            pass
+        invalidate_post_cache()
+
+    def delete_post(self, post_id: str, year: int) -> bool:
+        fname = self._year_filename(year)
+        posts = self._load_year_posts_remote(year)
+        remaining = [p for p in posts if p.get("id") != post_id]
+        if len(remaining) == len(posts):
+            return False
+        self._put_remote_json(
+            fname,
+            remaining,
+            f"Jake's Blog: Delete post {post_id} ({year})",
+        )
+        try:
+            self.local_mirror.delete_post(post_id, year)
+        except OSError:
+            pass
+        invalidate_post_cache()
+        return True
+
+    def increment_views(self, post_id: str, year: int) -> int | None:
+        fname = self._year_filename(year)
+        posts = self._load_year_posts_remote(year)
+        for idx, item in enumerate(posts):
+            if item.get("id") == post_id:
+                new_views = int(item.get("views", 0)) + 1
+                item["views"] = new_views
+                posts[idx] = item
+                self._put_remote_json(fname, posts, f"Jake's Blog: Increment views {post_id}")
+                invalidate_post_cache()
+                return new_views
+        return None
+
+    def add_comment(self, post_id: str, year: int, comment: dict[str, Any]) -> bool:
+        fname = self._year_filename(year)
+        posts = self._load_year_posts_remote(year)
+        for idx, item in enumerate(posts):
+            if item.get("id") == post_id:
+                comments = list(item.get("comments", []))
+                comments.append(comment)
+                item["comments"] = comments
+                posts[idx] = item
+                self._put_remote_json(fname, posts, f"Jake's Blog: Add comment on {post_id}")
+                invalidate_post_cache()
+                return True
+        return False
+
+    def delete_comment(self, post_id: str, year: int, comment_id: str) -> bool:
+        fname = self._year_filename(year)
+        posts = self._load_year_posts_remote(year)
+        for idx, item in enumerate(posts):
+            if item.get("id") == post_id:
+                comments = list(item.get("comments", []))
+                filtered = [c for c in comments if c.get("id") != comment_id]
+                if len(filtered) == len(comments):
+                    return False
+                item["comments"] = filtered
+                posts[idx] = item
+                self._put_remote_json(fname, posts, f"Jake's Blog: Delete comment on {post_id}")
+                invalidate_post_cache()
+                return True
+        return False
+
+    def load_users(self) -> dict[str, dict[str, Any]]:
+        data = self._get_remote_json("users.json", default={})
+        return data if isinstance(data, dict) else {}
+
+    def save_users(self, users: dict[str, dict[str, Any]]) -> None:
+        self._put_remote_json("users.json", users, "Jake's Blog: Update users.json")
+        try:
+            self.local_mirror.save_users(users)
+        except OSError:
+            pass
+
+
+class SupabaseStorage(BaseBlogStorage):
+    """Supabase REST API 기반 영구 데이터베이스 저장소 구현체."""
+
+    def __init__(self, url: str, key: str, session: requests.Session | None = None) -> None:
+        self.url = url.strip().rstrip("/")
+        self.key = key.strip()
+        self.session = session or requests.Session()
+        self.session.headers.update(
+            {
+                "apikey": self.key,
+                "Authorization": f"Bearer {self.key}",
+                "Content-Type": "application/json",
+                "Prefer": "resolution=merge-duplicates,return=representation",
+            }
+        )
+
+    @property
+    def storage_mode_label(self) -> str:
+        return "Supabase 영구 DB (`jakes_blog_posts`)"
+
+    @property
+    def is_persistent(self) -> bool:
+        return True
+
+    def _endpoint(self, table: str) -> str:
+        return f"{self.url}/rest/v1/{table}"
+
+    def list_storage_files(self) -> list[str]:
+        posts = self.load_all_posts()
+        years = sorted({extract_post_year(p) for p in posts}, reverse=True)
+        return [f"Supabase({y})" for y in years]
+
+    def has_any_post_data(self) -> bool:
+        resp = self.session.get(
+            self._endpoint("jakes_blog_posts"),
+            params={"select": "id", "limit": "1"},
+            timeout=10,
+        )
+        if resp.status_code >= 400:
+            raise StorageWriteError(f"Supabase 조회 실패 ({resp.status_code}): {resp.text[:200]}")
+        return bool(resp.json())
+
+    def _fetch_all_posts_remote(self) -> list[dict[str, Any]]:
+        resp = self.session.get(
+            self._endpoint("jakes_blog_posts"),
+            params={"select": "payload", "order": "created_at.desc"},
+            timeout=12,
+        )
+        if resp.status_code >= 400:
+            raise StorageWriteError(f"Supabase 로드 실패 ({resp.status_code}): {resp.text[:200]}")
+        rows = resp.json()
+        records = [r["payload"] for r in rows if isinstance(r, dict) and isinstance(r.get("payload"), dict)]
+        return _normalize_post_list(records)
+
+    def load_all_posts(self) -> list[dict[str, Any]]:
+        cached = _cached_load_supabase_posts(self, self.url)
+        return [dict(item) for item in cached]
+
+    def save_post(self, post: dict[str, Any]) -> None:
+        year = extract_post_year(post)
+        post["year"] = year
+        row = {
+            "id": post["id"],
+            "year": year,
+            "created_at": str(post.get("created_at", "")),
+            "payload": post,
+        }
+        resp = self.session.post(self._endpoint("jakes_blog_posts"), json=row, timeout=12)
+        if resp.status_code >= 400:
+            raise StorageWriteError(f"Supabase 저장 실패 ({resp.status_code}): {resp.text[:200]}")
+        invalidate_post_cache()
+
+    def delete_post(self, post_id: str, year: int) -> bool:
+        _ = year
+        resp = self.session.delete(
+            self._endpoint("jakes_blog_posts"),
+            params={"id": f"eq.{post_id}"},
+            timeout=10,
+        )
+        if resp.status_code >= 400:
+            raise StorageWriteError(f"Supabase 삭제 실패 ({resp.status_code}): {resp.text[:200]}")
+        invalidate_post_cache()
+        return bool(resp.json())
+
+    def increment_views(self, post_id: str, year: int) -> int | None:
+        _ = year
+        post = self.get_post_by_id(post_id)
+        if not post:
+            return None
+        new_views = int(post.get("views", 0)) + 1
+        post["views"] = new_views
+        self.save_post(post)
+        return new_views
+
+    def add_comment(self, post_id: str, year: int, comment: dict[str, Any]) -> bool:
+        _ = year
+        post = self.get_post_by_id(post_id)
+        if not post:
+            return False
+        comments = list(post.get("comments", []))
+        comments.append(comment)
+        post["comments"] = comments
+        self.save_post(post)
+        return True
+
+    def delete_comment(self, post_id: str, year: int, comment_id: str) -> bool:
+        _ = year
+        post = self.get_post_by_id(post_id)
+        if not post:
+            return False
+        comments = list(post.get("comments", []))
+        filtered = [c for c in comments if c.get("id") != comment_id]
+        if len(filtered) == len(comments):
+            return False
+        post["comments"] = filtered
+        self.save_post(post)
+        return True
+
+    def load_users(self) -> dict[str, dict[str, Any]]:
+        resp = self.session.get(
+            self._endpoint("jakes_blog_users"),
+            params={"select": "username,payload"},
+            timeout=10,
+        )
+        if resp.status_code >= 400:
+            raise StorageWriteError(f"Supabase 사용자 조회 실패 ({resp.status_code}): {resp.text[:200]}")
+        rows = resp.json()
+        return {
+            str(r["username"]): r["payload"]
+            for r in rows
+            if isinstance(r, dict) and r.get("username") and isinstance(r.get("payload"), dict)
+        }
+
+    def save_users(self, users: dict[str, dict[str, Any]]) -> None:
+        rows = [{"username": uname, "payload": rec} for uname, rec in users.items()]
+        if not rows:
+            return
+        resp = self.session.post(self._endpoint("jakes_blog_users"), json=rows, timeout=12)
+        if resp.status_code >= 400:
+            raise StorageWriteError(f"Supabase 사용자 저장 실패 ({resp.status_code}): {resp.text[:200]}")
+
+
+def _read_secret_section(section_name: str) -> dict[str, Any]:
+    try:
+        if section_name in st.secrets:
+            return dict(st.secrets[section_name])
+    except Exception:
+        pass
+    return {}
+
+
+def create_storage() -> BaseBlogStorage:
+    """Secrets 또는 환경변수 설정에 따라 최적의 영구 저장소 백엔드를 자동 선택합니다."""
+    gh_sec = _read_secret_section("github")
+    gh_token = str(gh_sec.get("token") or os.environ.get("GITHUB_TOKEN", "")).strip()
+    gh_repo = str(gh_sec.get("repo") or os.environ.get("GITHUB_REPO", "")).strip()
+    if gh_token and gh_repo:
+        gh_branch = str(gh_sec.get("branch") or os.environ.get("GITHUB_BRANCH", "blog-data")).strip()
+        gh_path = str(gh_sec.get("base_path") or os.environ.get("GITHUB_DATA_PATH", "data")).strip()
+        return GitHubJSONStorage(token=gh_token, repo=gh_repo, branch=gh_branch, base_path=gh_path)
+
+    sb_sec = _read_secret_section("supabase")
+    sb_url = str(sb_sec.get("url") or os.environ.get("SUPABASE_URL", "")).strip()
+    sb_key = str(sb_sec.get("key") or os.environ.get("SUPABASE_KEY", "")).strip()
+    if sb_url and sb_key:
+        return SupabaseStorage(url=sb_url, key=sb_key)
+
+    return YearlyJSONStorage()
+
+
+# 전역 스토리지 인스턴스
+STORAGE: BaseBlogStorage = create_storage()
 
 
 # =============================================================================
@@ -316,25 +870,34 @@ def verify_password(password: str, stored_hash: str, salt: str) -> bool:
     return hmac.compare_digest(computed, stored_hash)
 
 
-def ensure_initial_data(storage: YearlyJSONStorage = STORAGE) -> None:
+def ensure_initial_data(storage: BaseBlogStorage | None = None) -> None:
     """
     초기 실행 시 관리자 계정(admin / jake2026)과 연도별 샘플 게시물
     (JakeBlog_2025.json, JakeBlog_2026.json)이 없으면 자동 생성합니다.
+    원격 저장소(GitHub/Supabase) 일시적 통신 오류 시에는 기존 데이터를 덮어쓰지 않습니다.
     """
-    storage.data_dir.mkdir(parents=True, exist_ok=True)
+    active_storage = storage or STORAGE
+    if isinstance(active_storage, YearlyJSONStorage):
+        active_storage.data_dir.mkdir(parents=True, exist_ok=True)
 
-    users = storage.load_users()
-    if DEFAULT_ADMIN_ID not in users:
-        pw_hash, salt = hash_password(DEFAULT_ADMIN_PW)
-        users[DEFAULT_ADMIN_ID] = {
-            "password_hash": pw_hash,
-            "salt": salt,
-            "role": "admin",
-            "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        }
-        storage.save_users(users)
+    try:
+        users = active_storage.load_users()
+        if DEFAULT_ADMIN_ID not in users:
+            pw_hash, salt = hash_password(DEFAULT_ADMIN_PW)
+            users[DEFAULT_ADMIN_ID] = {
+                "password_hash": pw_hash,
+                "salt": salt,
+                "role": "admin",
+                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            active_storage.save_users(users)
 
-    if not storage.list_year_files():
+        has_posts = active_storage.has_any_post_data()
+    except StorageWriteError as exc:
+        st.session_state["storage_init_warning"] = str(exc)
+        return
+
+    if not has_posts:
         sample_posts = [
             {
                 "id": "post_2025_001",
@@ -401,13 +964,14 @@ def ensure_initial_data(storage: YearlyJSONStorage = STORAGE) -> None:
             },
         ]
         for post in sample_posts:
-            storage.save_post(post)
+            active_storage.save_post(post)
 
 
 def register_user(
-    username: str, password: str, storage: YearlyJSONStorage = STORAGE
+    username: str, password: str, storage: BaseBlogStorage | None = None
 ) -> tuple[bool, str]:
     """신규 사용자 계정을 등록합니다."""
+    active_storage = storage or STORAGE
     clean_id = username.strip()
     if not clean_id:
         return False, "아이디를 입력해 주세요."
@@ -416,7 +980,7 @@ def register_user(
     if len(password) < 4:
         return False, "비밀번호는 최소 4자 이상이어야 합니다."
 
-    users = storage.load_users()
+    users = active_storage.load_users()
     if clean_id in users:
         return False, f"'{clean_id}'는 이미 사용 중인 아이디입니다."
 
@@ -427,16 +991,17 @@ def register_user(
         "role": "user",
         "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
-    storage.save_users(users)
+    active_storage.save_users(users)
     return True, "회원가입이 완료되었습니다! 이제 로그인할 수 있습니다."
 
 
 def authenticate_user(
-    username: str, password: str, storage: YearlyJSONStorage = STORAGE
+    username: str, password: str, storage: BaseBlogStorage | None = None
 ) -> tuple[bool, str]:
     """아이디와 비밀번호를 확인합니다."""
+    active_storage = storage or STORAGE
     clean_id = username.strip()
-    users = storage.load_users()
+    users = active_storage.load_users()
     user_record = users.get(clean_id)
     if not user_record:
         return False, "존재하지 않는 아이디입니다."
@@ -449,10 +1014,11 @@ def change_password(
     username: str,
     current_pw: str,
     new_pw: str,
-    storage: YearlyJSONStorage = STORAGE,
+    storage: BaseBlogStorage | None = None,
 ) -> tuple[bool, str]:
     """로그인한 사용자의 비밀번호를 변경합니다."""
-    users = storage.load_users()
+    active_storage = storage or STORAGE
+    users = active_storage.load_users()
     user_record = users.get(username)
     if not user_record:
         return False, "사용자 정보를 찾을 수 없습니다."
@@ -466,7 +1032,7 @@ def change_password(
     user_record["salt"] = new_salt
     user_record["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     users[username] = user_record
-    storage.save_users(users)
+    active_storage.save_users(users)
     return True, "비밀번호가 성공적으로 변경되었습니다."
 
 
@@ -948,6 +1514,50 @@ def inject_custom_css() -> None:
             color: #0a1f44 !important;
         }
 
+        /* =====================================================================
+           6. 최상단 좌측 "Jake's Blog" 타이틀 강조 (2배 이상 큰 폰트 + 노란색)
+           ===================================================================== */
+        .st-key-brand_home_btn button {
+            background: linear-gradient(135deg, #0b1f42 0%, #15366c 100%) !important;
+            border: 2px solid #facc15 !important;
+            border-radius: 10px !important;
+            padding: 0.45rem 0.9rem !important;
+            min-height: 58px !important;
+        }
+
+        .st-key-brand_home_btn button,
+        .st-key-brand_home_btn button *,
+        .st-key-brand_home_btn button p {
+            font-size: 2.15rem !important;
+            font-weight: 900 !important;
+            color: #facc15 !important;
+            fill: #facc15 !important;
+            line-height: 1.15 !important;
+            letter-spacing: -0.02em !important;
+            text-shadow: 0 2px 10px rgba(250, 204, 21, 0.35) !important;
+        }
+
+        .st-key-brand_home_btn button:hover {
+            background: linear-gradient(135deg, #102a58 0%, #1d498a 100%) !important;
+            border-color: #fef08a !important;
+        }
+
+        .st-key-brand_home_btn button:hover *,
+        .st-key-brand_home_btn button:hover p {
+            color: #fef08a !important;
+        }
+
+        /* 카테고리 메뉴 11개 버튼("전체" 포함) 한 줄 컴팩트 정렬 */
+        [class*="st-key-cat_btn_"] button {
+            padding: 0.35rem 0.25rem !important;
+            min-height: 38px !important;
+        }
+
+        [class*="st-key-cat_btn_"] button p {
+            font-size: 0.86rem !important;
+            white-space: nowrap !important;
+        }
+
         /* 커스텀 블로그 UI 카드 및 헤더 */
         .blog-brand {
             font-size: 1.95rem;
@@ -1086,7 +1696,7 @@ def inject_custom_css() -> None:
 
 
 # =============================================================================
-# 6. 세션 상태 및 다이얼로그(로그인 / 회원가입 / 비밀번호 변경 / 이메일 전송)
+# 6. 세션 상태 및 다이얼로그(로그인 / 회원가입 / 비밀번호 변경)
 # =============================================================================
 
 
@@ -1094,7 +1704,7 @@ def init_session_state() -> None:
     """애플리케이션 전역 세션 상태를 초기화하고 쿼리 파라미터 딥링크를 처리합니다."""
     defaults: dict[str, Any] = {
         "current_user": None,
-        "selected_category": CATEGORIES[0],
+        "selected_category": ALL_CATEGORY,
         "view": "list",  # "list" | "detail" | "editor"
         "selected_post_id": None,
         "editor_mode": "create",  # "create" | "edit"
@@ -1106,6 +1716,7 @@ def init_session_state() -> None:
         "last_viewed_post_id": None,
         "confirm_delete_post_id": None,
         "show_copy_box_for": None,
+        "storage_init_warning": None,
     }
     for key, val in defaults.items():
         if key not in st.session_state:
@@ -1121,11 +1732,13 @@ def init_session_state() -> None:
             st.session_state["view"] = "detail"
 
 
-def navigate_to_list(clear_search: bool = False) -> None:
+def navigate_to_list(clear_search: bool = False, reset_to_all: bool = False) -> None:
     st.session_state["view"] = "list"
     st.session_state["selected_post_id"] = None
     st.session_state["confirm_delete_post_id"] = None
     st.session_state["show_copy_box_for"] = None
+    if reset_to_all:
+        st.session_state["selected_category"] = ALL_CATEGORY
     if clear_search:
         st.session_state["search_query"] = ""
     if "post_id" in st.query_params:
@@ -1219,77 +1832,18 @@ def open_change_password_dialog() -> None:
             st.error(msg)
 
 
-@st.dialog("✉️ 게시물 이메일 전송")
-def open_email_dialog(post: dict[str, Any]) -> None:
-    title = post.get("title", "제목 없음")
-    author = post.get("author", "")
-    created_at = post.get("created_at", "")
-    plain_preview = strip_html(post.get("content_html", ""))[:500]
-    share_param = f"?post_id={post.get('id', '')}"
-
-    subject = f"[Jake's Blog] {title}"
-    body = (
-        f"제목: {title}\n"
-        f"작성자: {author} | 작성일: {created_at}\n"
-        f"게시물 링크 파라미터: {share_param}\n\n"
-        f"--- 본문 요약 ---\n{plain_preview}"
-    )
-
-    st.markdown("#### 1) 기본 메일 앱으로 바로 보내기")
-    mailto_url = f"mailto:?subject={quote(subject)}&body={quote(body)}"
-    st.link_button("📨 기본 이메일 클라이언트로 열기 (mailto)", mailto_url, use_container_width=True)
-
-    st.divider()
-    st.markdown("#### 2) SMTP 서버로 직접 전송")
-    smtp_secrets = {}
-    try:
-        if "smtp" in st.secrets:
-            smtp_secrets = dict(st.secrets["smtp"])
-    except Exception:
-        smtp_secrets = {}
-
-    with st.form("smtp_email_form"):
-        to_addr = st.text_input("받는 사람 이메일", placeholder="recipient@example.com")
-        smtp_host = st.text_input("SMTP 호스트", value=str(smtp_secrets.get("host", "smtp.gmail.com")))
-        smtp_port = st.number_input("SMTP 포트 (TLS)", value=int(smtp_secrets.get("port", 587)), min_value=1, max_value=65535)
-        sender_addr = st.text_input("보내는 사람 이메일", value=str(smtp_secrets.get("username", "")))
-        sender_pw = st.text_input("SMTP 앱 비밀번호", type="password", value=str(smtp_secrets.get("password", "")))
-        custom_note = st.text_area("추가 메시지 (선택)", placeholder="함께 전달할 인사말을 입력하세요.")
-        send_clicked = st.form_submit_button("지금 이메일 발송", type="primary", use_container_width=True)
-
-    if send_clicked:
-        if not to_addr.strip() or not sender_addr.strip() or not sender_pw:
-            st.error("받는 사람, 보내는 사람 이메일 및 SMTP 비밀번호를 모두 입력해 주세요.")
-            return
-        try:
-            msg = EmailMessage()
-            msg["Subject"] = subject
-            msg["From"] = sender_addr.strip()
-            msg["To"] = to_addr.strip()
-            full_body = f"{custom_note.strip()}\n\n{body}" if custom_note.strip() else body
-            msg.set_content(full_body)
-
-            with smtplib.SMTP(smtp_host.strip(), int(smtp_port), timeout=10) as server:
-                server.starttls()
-                server.login(sender_addr.strip(), sender_pw)
-                server.send_message(msg)
-            st.success(f"{to_addr.strip()} 주소로 이메일을 성공적으로 발송했습니다.")
-        except Exception as exc:
-            st.error(f"이메일 전송에 실패했습니다: {exc}")
-
-
 # =============================================================================
 # 7. UI 렌더링 (헤더, 카테고리 메뉴, 목록, 상세 보기, 글쓰기 에디터)
 # =============================================================================
 
 
 def render_header() -> None:
-    """상단 헤더: 좌측 Title / 중앙~우측 검색창 / 우측 끝 인증 버튼."""
-    col_title, col_search, col_auth = st.columns([2.6, 3.6, 3.4], vertical_alignment="center")
+    """상단 헤더: 좌측 Title(노란색 2배 이상 강조) / 중앙~우측 검색창 / 우측 끝 인증 버튼."""
+    col_title, col_search, col_auth = st.columns([3.4, 3.2, 3.4], vertical_alignment="center")
 
     with col_title:
         if st.button(f"📘 {APP_TITLE}", key="brand_home_btn", use_container_width=True):
-            navigate_to_list(clear_search=True)
+            navigate_to_list(clear_search=True, reset_to_all=True)
             st.rerun()
 
     with col_search:
@@ -1337,10 +1891,10 @@ def render_header() -> None:
 
 
 def render_category_bar() -> None:
-    """Title 바로 하단에 10개 카테고리 메뉴 바를 렌더링합니다."""
-    cols = st.columns(len(CATEGORIES))
+    """Title 바로 하단에 '전체' + 10개 카테고리 메뉴 바를 렌더링합니다."""
+    cols = st.columns([1.35 if cat == "Good Life" else 1.0 for cat in MENU_CATEGORIES])
     active_cat = st.session_state["selected_category"]
-    for idx, cat in enumerate(CATEGORIES):
+    for idx, cat in enumerate(MENU_CATEGORIES):
         with cols[idx]:
             btn_type = "primary" if (cat == active_cat and not st.session_state["search_query"]) else "secondary"
             if st.button(cat, key=f"cat_btn_{cat}", type=btn_type, use_container_width=True):
@@ -1351,7 +1905,7 @@ def render_category_bar() -> None:
 
 
 def render_list_view() -> None:
-    """카테고리별/검색 결과 게시물 목록 화면 (`제목 | 작성자 ID | 작성날짜 | 조회수`)."""
+    """카테고리별/전체/검색 결과 게시물 목록 화면 (`제목 | 작성자 ID | 작성날짜 | 조회수`)."""
     all_posts = STORAGE.load_all_posts()
     query = st.session_state["search_query"].strip().lower()
     active_cat = st.session_state["selected_category"]
@@ -1364,6 +1918,8 @@ def render_list_view() -> None:
     with top_l:
         if query:
             st.markdown(f"### 🔎 검색 결과: `{st.session_state['search_query'].strip()}`")
+        elif active_cat == ALL_CATEGORY:
+            st.markdown("### 📚 전체 게시판 (최신 작성 순)")
         else:
             st.markdown(f"### 📂 {active_cat} 게시판")
     with top_mid:
@@ -1386,7 +1942,7 @@ def render_list_view() -> None:
                 st.toast("글쓰기는 로그인 후 이용할 수 있습니다.", icon="🔐")
                 open_login_dialog()
 
-    # 필터링 적용
+    # 필터링 적용 (load_all_posts가 created_at 내림차순이므로 전체/카테고리 모두 최신 작성순 유지)
     filtered: list[dict[str, Any]] = []
     for post in all_posts:
         if selected_year != "전체" and str(extract_post_year(post)) != selected_year:
@@ -1396,11 +1952,34 @@ def render_list_view() -> None:
             haystack_body = strip_html(str(post.get("content_html", ""))).lower()
             if query in haystack_title or query in haystack_body:
                 filtered.append(post)
+        elif active_cat == ALL_CATEGORY:
+            filtered.append(post)
         else:
             if post.get("category") == active_cat:
                 filtered.append(post)
 
-    st.caption(f"총 **{len(filtered)}**개의 게시물 | 저장된 연도 파일: {', '.join(p.name for p in STORAGE.list_year_files()) or '없음'}")
+    storage_files = ", ".join(STORAGE.list_storage_files()) or "없음"
+    persistence_badge = (
+        f"🟢 영구 저장: {STORAGE.storage_mode_label}"
+        if STORAGE.is_persistent
+        else f"🟡 로컬 저장 모드: {STORAGE.storage_mode_label}"
+    )
+    st.caption(f"총 **{len(filtered)}**개의 게시물 | 저장 파일: {storage_files} | {persistence_badge}")
+
+    if not STORAGE.is_persistent:
+        with st.expander("⚠️ Streamlit Cloud 영구 저장 설정 안내 (재시작 시 글 삭제 방지)", expanded=False):
+            st.warning(
+                "현재는 로컬 파일(`data/JakeBlog_YYYY.json`)에만 저장됩니다. "
+                "Streamlit Community Cloud는 앱이 절전(Sleep) 후 재부팅되면 로컬 디스크가 초기화되므로, "
+                "아래 Secrets를 추가해야 작성한 글이 영구 보존됩니다."
+            )
+            st.code(
+                '[github]\n'
+                'token = "github_pat_발급받은토큰"\n'
+                'repo = "본인GitHub아이디/저장소이름"\n'
+                'branch = "blog-data"',
+                language="toml",
+            )
 
     # 리스트 테이블 헤더: 제목 | 작성자 ID | 작성날짜 | 조회수
     st.markdown(
@@ -1417,35 +1996,72 @@ def render_list_view() -> None:
 
     if not filtered:
         st.info("표시할 게시물이 없습니다. 우측 상단 '✏️ 글쓰기' 버튼을 눌러 첫 글을 작성해 보세요!")
-        return
+    else:
+        show_cat_prefix = bool(query or active_cat == ALL_CATEGORY)
+        for post in filtered:
+            c_title, c_author, c_date, c_views = st.columns([5.0, 1.6, 2.0, 1.0], vertical_alignment="center")
+            comment_cnt = len(post.get("comments", []))
+            attach_cnt = len(post.get("attachments", []))
+            badges = ""
+            if comment_cnt:
+                badges += f" 💬{comment_cnt}"
+            if attach_cnt:
+                badges += f" 📎{attach_cnt}"
+            cat_prefix = f"[{post.get('category', '')}] " if show_cat_prefix else ""
 
-    for post in filtered:
-        c_title, c_author, c_date, c_views = st.columns([5.0, 1.6, 2.0, 1.0], vertical_alignment="center")
-        comment_cnt = len(post.get("comments", []))
-        attach_cnt = len(post.get("attachments", []))
-        badges = ""
-        if comment_cnt:
-            badges += f" 💬{comment_cnt}"
-        if attach_cnt:
-            badges += f" 📎{attach_cnt}"
-        cat_prefix = f"[{post.get('category', '')}] " if query else ""
+            with c_title:
+                label = f"{cat_prefix}{post.get('title', '제목 없음')}{badges}"
+                if st.button(label, key=f"open_post_{post['id']}", use_container_width=True):
+                    navigate_to_detail(post)
+                    st.rerun()
+            with c_author:
+                st.markdown(
+                    f"<div style='padding:6px 4px;color:#dbeafe;'>{html_lib.escape(str(post.get('author', '')))}</div>",
+                    unsafe_allow_html=True,
+                )
+            with c_date:
+                created_str = str(post.get("created_at", ""))[:16]
+                st.markdown(
+                    f"<div style='padding:6px 4px;color:#bfdbfe;font-size:0.9rem;'>{html_lib.escape(created_str)}</div>",
+                    unsafe_allow_html=True,
+                )
+            with c_views:
+                st.markdown(
+                    f"<div style='padding:6px 8px;text-align:right;color:#93c5fd;font-weight:700;'>"
+                    f"{int(post.get('views', 0))}</div>",
+                    unsafe_allow_html=True,
+                )
 
-        with c_title:
-            label = f"{cat_prefix}{post.get('title', '제목 없음')}{badges}"
-            if st.button(label, key=f"open_post_{post['id']}", use_container_width=True):
-                navigate_to_detail(post)
-                st.rerun()
-        with c_author:
-            st.markdown(f"<div style='padding:6px 4px;color:#dbeafe;'>{html_lib.escape(str(post.get('author', '')))}</div>", unsafe_allow_html=True)
-        with c_date:
-            created_str = str(post.get("created_at", ""))[:16]
-            st.markdown(f"<div style='padding:6px 4px;color:#bfdbfe;font-size:0.9rem;'>{html_lib.escape(created_str)}</div>", unsafe_allow_html=True)
-        with c_views:
-            st.markdown(
-                f"<div style='padding:6px 8px;text-align:right;color:#93c5fd;font-weight:700;'>"
-                f"{int(post.get('views', 0))}</div>",
-                unsafe_allow_html=True,
-            )
+    # 관리자 전용 전체 JSON 백업 / 복원 도구
+    if st.session_state.get("current_user") == DEFAULT_ADMIN_ID:
+        with st.expander("💾 관리자 전용: 전체 게시물 JSON 백업 / 복원", expanded=False):
+            backup_bytes = json.dumps(all_posts, ensure_ascii=False, indent=2).encode("utf-8")
+            b_col1, b_col2 = st.columns(2)
+            with b_col1:
+                st.download_button(
+                    label="⬇️ 전체 게시물 백업 다운로드 (.json)",
+                    data=backup_bytes,
+                    file_name=f"JakeBlog_backup_{datetime.now().strftime('%Y%m%d_%H%M')}.json",
+                    mime="application/json",
+                    use_container_width=True,
+                )
+            with b_col2:
+                restore_file = st.file_uploader(
+                    "백업 JSON 파일로 복원",
+                    type=["json"],
+                    key="admin_backup_restore_uploader",
+                )
+                if restore_file is not None and st.button("⬆️ 백업 데이터 병합 복원", key="btn_restore_json", use_container_width=True):
+                    try:
+                        loaded = json.loads(restore_file.getvalue().decode("utf-8"))
+                        if isinstance(loaded, list):
+                            cnt = STORAGE.import_posts(loaded)
+                            st.success(f"{cnt}개의 게시물을 복원했습니다.")
+                            st.rerun()
+                        else:
+                            st.error("올바른 게시물 배열 JSON 형식이 아닙니다.")
+                    except Exception as exc:
+                        st.error(f"복원 중 오류가 발생했습니다: {exc}")
 
 
 def render_detail_view() -> None:
@@ -1509,8 +2125,8 @@ def render_detail_view() -> None:
                         use_container_width=True,
                     )
 
-    # 상세 보기 하단 5개 버튼: "목록으로", "수정", "삭제", "주소복사", "이메일 전송"
-    b1, b2, b3, b4, b5 = st.columns(5)
+    # 상세 보기 하단 4개 버튼: "목록으로", "수정", "삭제", "주소복사"
+    b1, b2, b3, b4 = st.columns(4)
     with b1:
         if st.button("📋 목록으로", key="detail_btn_list", use_container_width=True):
             navigate_to_list()
@@ -1525,9 +2141,6 @@ def render_detail_view() -> None:
     with b4:
         if st.button("🔗 주소복사", key="detail_btn_copy", use_container_width=True):
             st.session_state["show_copy_box_for"] = post["id"]
-    with b5:
-        if st.button("✉️ 이메일 전송", key="detail_btn_email", use_container_width=True):
-            open_email_dialog(post)
 
     # Read Only 안내
     if not is_owner:
@@ -1650,9 +2263,17 @@ def render_editor_view() -> None:
 
     st.markdown("### ✏️ 새 글 작성" if mode == "create" else "### 🛠️ 게시물 수정")
 
-    default_cat = editing_post["category"] if editing_post else st.session_state["selected_category"]
+    selected_cat = st.session_state["selected_category"]
+    default_cat = (
+        editing_post["category"]
+        if editing_post
+        else (selected_cat if selected_cat in CATEGORIES else CATEGORIES[0])
+    )
     default_title = editing_post["title"] if editing_post else ""
-    default_html = editing_post.get("content_html", "") if editing_post else "<p></p>"
+    token = st.session_state["editor_session_token"]
+    draft_key = f"editor_draft_{token}"
+    if draft_key not in st.session_state:
+        st.session_state[draft_key] = editing_post.get("content_html", "") if editing_post else "<p></p>"
 
     col_cat, col_title = st.columns([2, 6])
     with col_cat:
@@ -1663,14 +2284,15 @@ def render_editor_view() -> None:
             "제목",
             value=default_title,
             placeholder="게시물 제목을 입력하세요",
-            key=f"editor_title_{st.session_state['editor_session_token']}",
+            key=f"editor_title_{token}",
         )
 
     st.markdown("**본문 에디터 (폰트 / 크기 / 색상 / 표 / 그림 삽입 / HTML 소스 편집)**")
     edited_html = render_rich_editor(
-        initial_html=default_html,
-        editor_id=st.session_state["editor_session_token"],
+        initial_html=st.session_state[draft_key],
+        editor_id=token,
     )
+    st.session_state[draft_key] = edited_html
 
     # 수정 모드일 때 기존 첨부파일 유지/삭제 선택
     kept_attachments: list[dict[str, Any]] = []
@@ -1729,35 +2351,38 @@ def render_editor_view() -> None:
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         safe_content = sanitize_html(edited_html)
 
-        if mode == "edit" and editing_post:
-            updated_post = dict(editing_post)
-            updated_post["category"] = chosen_category
-            updated_post["title"] = clean_title
-            updated_post["content_html"] = safe_content
-            updated_post["updated_at"] = now_str
-            updated_post["attachments"] = new_attachments
-            STORAGE.save_post(updated_post)
-            st.success("게시물이 수정되어 JSON 파일에 반영되었습니다.")
-            navigate_to_detail(updated_post)
-            st.rerun()
-        else:
-            new_post = {
-                "id": f"post_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}",
-                "category": chosen_category,
-                "title": clean_title,
-                "content_html": safe_content,
-                "author": current_user,
-                "created_at": now_str,
-                "updated_at": now_str,
-                "year": datetime.now().year,
-                "views": 0,
-                "attachments": new_attachments,
-                "comments": [],
-            }
-            STORAGE.save_post(new_post)
-            st.success(f"새 글이 `data/{POST_FILE_PREFIX}{new_post['year']}.json`에 저장되었습니다!")
-            navigate_to_detail(new_post)
-            st.rerun()
+        try:
+            if mode == "edit" and editing_post:
+                updated_post = dict(editing_post)
+                updated_post["category"] = chosen_category
+                updated_post["title"] = clean_title
+                updated_post["content_html"] = safe_content
+                updated_post["updated_at"] = now_str
+                updated_post["attachments"] = new_attachments
+                STORAGE.save_post(updated_post)
+                st.success("게시물이 수정되어 저장소에 반영되었습니다.")
+                navigate_to_detail(updated_post)
+                st.rerun()
+            else:
+                new_post = {
+                    "id": f"post_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}",
+                    "category": chosen_category,
+                    "title": clean_title,
+                    "content_html": safe_content,
+                    "author": current_user,
+                    "created_at": now_str,
+                    "updated_at": now_str,
+                    "year": datetime.now().year,
+                    "views": 0,
+                    "attachments": new_attachments,
+                    "comments": [],
+                }
+                STORAGE.save_post(new_post)
+                st.success(f"새 글이 저장소에 영구 저장되었습니다! (`{POST_FILE_PREFIX}{new_post['year']}.json`)")
+                navigate_to_detail(new_post)
+                st.rerun()
+        except StorageWriteError as exc:
+            st.error(f"게시물 저장 중 오류가 발생했습니다: {exc}")
 
 
 # =============================================================================
@@ -1776,6 +2401,9 @@ def main() -> None:
     inject_custom_css()
     ensure_initial_data()
     init_session_state()
+
+    if st.session_state.get("storage_init_warning"):
+        st.warning(f"⚠️ 저장소 초기화 연결 경고: {st.session_state['storage_init_warning']}")
 
     render_header()
     render_category_bar()

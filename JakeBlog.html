@@ -508,7 +508,7 @@
       }
       debounceTimer = setTimeout(function () {
         syncNow(false);
-      }, 450);
+      }, 250);
     }
 
     // -------------------------------------------------------------------------
@@ -779,6 +779,14 @@
     });
 
     window.addEventListener("resize", updateFrameHeight);
+    document.addEventListener("visibilitychange", function () {
+      if (document.visibilityState === "hidden") {
+        syncNow(false);
+      }
+    });
+    window.addEventListener("pagehide", function () {
+      syncNow(false);
+    });
   </script>
 </body>
 </html>
