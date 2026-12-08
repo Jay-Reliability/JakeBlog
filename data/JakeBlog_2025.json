@@ -1,0 +1,22 @@
+[
+  {
+    "id": "post_2025_001",
+    "category": "철학",
+    "title": "사유의 깊이를 기록하는 아카이브를 시작하며",
+    "content_html": "<h2>기록이 사유를 만든다</h2><p>과거의 생각을 기록으로 남기면, 현재의 나와 대화할 수 있는 소중한 다리가 됩니다.</p><blockquote>좋은 질문 하나가 백 개의 성급한 답보다 낫다.</blockquote><p>이 글은 <strong>2025년 연도별 분할 파일(JakeBlog_2025.json)</strong> 동작 예시입니다.</p>",
+    "author": "admin",
+    "created_at": "2025-11-18 10:15:00",
+    "updated_at": "2025-11-18 10:15:00",
+    "year": 2025,
+    "views": 42,
+    "attachments": [],
+    "comments": [
+      {
+        "id": "cmt_init_1",
+        "author": "방문자",
+        "content": "멋진 블로그 개설을 축하합니다!",
+        "created_at": "2025-11-19 09:00:00"
+      }
+    ]
+  }
+]
