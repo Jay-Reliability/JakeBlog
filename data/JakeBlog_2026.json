@@ -127,7 +127,14 @@
     "year": 2026,
     "views": 4,
     "attachments": [],
-    "comments": []
+    "comments": [
+      {
+        "id": "cmt_d63f7a9d19",
+        "author": "gotokj",
+        "content": "Grit!\n바로 당신의 열정과 끈기,도전으로 만들어진 블로그를 보게 되어 찬사를 보냅니다^^",
+        "created_at": "2026-12-09 07:51:06"
+      }
+    ]
   },
   {
     "id": "post_20261208_122530_64f778",
