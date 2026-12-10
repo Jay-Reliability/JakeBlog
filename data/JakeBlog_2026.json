@@ -1,18 +1,5 @@
 [
   {
-    "id": "post_20261210_124236_8e0ffa",
-    "category": "Good Life",
-    "title": "test",
-    "content_html": "test<p></p>",
-    "author": "admin",
-    "created_at": "2026-12-10 12:42:36",
-    "updated_at": "2026-12-10 12:42:36",
-    "year": 2026,
-    "views": 1,
-    "attachments": [],
-    "comments": []
-  },
-  {
     "id": "post_20261210_123254_5e05c3",
     "category": "Good Life",
     "title": "성공과 실패는 불가피하게 만나는 좌절과 시련에 어떻게 대응하느냐에 달려있다.",
