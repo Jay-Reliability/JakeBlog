@@ -12,10 +12,12 @@
 ├── JakeBlog.html        # 양방향 커스텀 WYSIWYG 에디터 (폰트/크기/색상/표/그림/HTML소스)
 ├── requirements.txt     # Streamlit Cloud 배포용 Python 의존성 (`streamlit`, `requests`)
 ├── README.md            # 실행 가이드, 클라우드 영구 저장소 설정 및 검증 시나리오
-└── data/                # 로컬 실행 시 자동 생성되는 데이터 디렉터리
+└── data/                # 실행 시 자동 생성되는 데이터 디렉터리
     ├── users.json           # 사용자 계정 정보 (PBKDF2-HMAC-SHA256 해시 저장)
-    ├── JakeBlog_2025.json   # 2025년 게시물 데이터 (연도별 분할)
-    └── JakeBlog_2026.json   # 2026년 게시물 데이터 (연도별 분할)
+    ├── index.json           # (GitHub 모드) 목록·검색용 경량 메타데이터 인덱스
+    ├── posts/YYYY/*.json    # (GitHub 모드) 게시글 1건별 개별 JSON 파일 분할 저장
+    ├── JakeBlog_2025.json   # 로컬/레거시 2025년 게시물 데이터 (연도별 분할)
+    └── JakeBlog_2026.json   # 로컬/레거시 2026년 게시물 데이터 (연도별 분할)
 ```
 
 ---
@@ -50,7 +52,12 @@ Streamlit Community Cloud는 서버를 **컨테이너 기반 임시 파일 시�
 - 일정 시간 접속이 없어 앱이 **절전(Sleep) 상태로 전환된 뒤 재시작**되거나, 새 커밋이 반영되어 재배포되면 컨테이너 내부 디스크가 초기화되어 **GitHub 저장소에 원래 들어 있던 초기 파일만 남고** 컨테이너 안에 저장했던 `data/*.json` 변경분은 모두 사라집니다.
 
 ### 해결 방법 1 (권장): GitHub 자동 커밋 영구 저장소 연동
-글쓰기·수정·삭제·회원가입·댓글 발생 즉시 GitHub API를 통해 전용 데이터 브랜치(`blog-data`)에 `data/JakeBlog_YYYY.json`과 `data/users.json`을 자동 커밋합니다. (`main` 브랜치를 건드리지 않으므로 불필요한 앱 재배포가 일어나지 않습니다.)
+글쓰기·수정·삭제·회원가입·댓글 발생 즉시 GitHub API를 통해 전용 데이터 브랜치(`blog-data`)에 자동 커밋합니다. (`main` 브랜치를 건드리지 않으므로 불필요한 앱 재배포가 일어나지 않습니다.)
+
+- **대용량·실시간 최적화 구조:**
+  - 신규/수정 글은 **`data/posts/YYYY/<post_id>.json`** 개별 파일로 저장하고, 목록·검색 화면은 경량 인덱스 **`data/index.json`**만 읽어와 수백 개의 글이 쌓여도 빠르고 안전하게 동작합니다.
+  - 기존 단일 연도 파일(`data/JakeBlog_2025.json`, `data/JakeBlog_2026.json`)이 **1MB를 초과하더라도** CDN 캐시(`raw.githubusercontent.com`)를 거치지 않고 **GitHub Git Blobs API**(최대 100MB 실시간 읽기)로 안전하게 병합 로드하여 완벽하게 하위 호환됩니다.
+  - 통신 오류 시 기존 파일을 절대 덮어쓰지 않으며, `admin` 로그인 후 `🔄 인덱스 재동기화 (index.json)` 버튼으로 언제든 인덱스를 수동 재구축할 수 있습니다.
 
 1. **GitHub Personal Access Token (Fine-grained) 발급**
    - GitHub 우측 상단 프로필 → **Settings** → **Developer settings** → **Personal access tokens** → **Fine-grained tokens** → **Generate new token**
