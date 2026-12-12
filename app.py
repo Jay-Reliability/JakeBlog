@@ -21,7 +21,7 @@ import secrets
 import tempfile
 import uuid
 from abc import ABC, abstractmethod
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -61,6 +61,12 @@ EDITOR_HTML_PATH = BASE_DIR / "JakeBlog.html"
 
 DEFAULT_ADMIN_ID = "admin"
 DEFAULT_ADMIN_PW = "jake2026"
+KST = timezone(timedelta(hours=9))
+
+
+def now_kst() -> datetime:
+    """대한민국 표준시(KST, UTC+9) 기준 현재 시각을 반환합니다."""
+    return datetime.now(KST)
 
 
 # =============================================================================
@@ -202,7 +208,7 @@ def extract_post_year(post: dict[str, Any]) -> int:
     match = re.match(r"^(\d{4})", created_at)
     if match:
         return int(match.group(1))
-    return datetime.now().year
+    return now_kst().year
 
 
 def _normalize_post_list(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1175,7 +1181,7 @@ def ensure_initial_data(storage: BaseBlogStorage | None = None) -> None:
                 "password_hash": pw_hash,
                 "salt": salt,
                 "role": "admin",
-                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "created_at": now_kst().strftime("%Y-%m-%d %H:%M:%S"),
             }
             active_storage.save_users(users)
 
@@ -1276,7 +1282,7 @@ def register_user(
         "password_hash": pw_hash,
         "salt": salt,
         "role": "user",
-        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "created_at": now_kst().strftime("%Y-%m-%d %H:%M:%S"),
     }
     active_storage.save_users(users)
     return True, "회원가입이 완료되었습니다! 이제 로그인할 수 있습니다."
@@ -1317,7 +1323,7 @@ def change_password(
     new_hash, new_salt = hash_password(new_pw)
     user_record["password_hash"] = new_hash
     user_record["salt"] = new_salt
-    user_record["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    user_record["updated_at"] = now_kst().strftime("%Y-%m-%d %H:%M:%S")
     users[username] = user_record
     active_storage.save_users(users)
     return True, "비밀번호가 성공적으로 변경되었습니다."
@@ -2438,7 +2444,7 @@ def render_list_view() -> None:
                     st.download_button(
                         label=f"⬇️ 백업 다운로드 ({st.session_state.get('admin_backup_count', 0)}건)",
                         data=st.session_state["admin_backup_bytes"],
-                        file_name=f"JakeBlog_backup_{datetime.now().strftime('%Y%m%d_%H%M')}.json",
+                        file_name=f"JakeBlog_backup_{now_kst().strftime('%Y%m%d_%H%M')}.json",
                         mime="application/json",
                         use_container_width=True,
                     )
@@ -2659,7 +2665,7 @@ def render_detail_view() -> None:
                 "id": f"cmt_{uuid.uuid4().hex[:10]}",
                 "author": final_author,
                 "content": cmt_content.strip(),
-                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "created_at": now_kst().strftime("%Y-%m-%d %H:%M:%S"),
             }
             try:
                 STORAGE.add_comment(post["id"], post_year, new_cmt)
@@ -2781,7 +2787,8 @@ def render_editor_view() -> None:
                     }
                 )
 
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        now_dt = now_kst()
+        now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
         safe_content = sanitize_html(edited_html)
 
         try:
@@ -2798,14 +2805,14 @@ def render_editor_view() -> None:
                 st.rerun()
             else:
                 new_post = {
-                    "id": f"post_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}",
+                    "id": f"post_{now_dt.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}",
                     "category": chosen_category,
                     "title": clean_title,
                     "content_html": safe_content,
                     "author": current_user,
                     "created_at": now_str,
                     "updated_at": now_str,
-                    "year": datetime.now().year,
+                    "year": now_dt.year,
                     "views": 0,
                     "attachments": new_attachments,
                     "comments": [],
